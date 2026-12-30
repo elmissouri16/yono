@@ -60,15 +60,29 @@ fn run() {
         .accessory()
         .keep_running()
         .windowless_at_login()
+        // In the Dock while the window is there (see `open`). Without it, Yono is only in the menu bar.
+        .on_close(|s, _| {
+            if let Some(services) = &s.services {
+                services.handle.set_dock_icon(false);
+            }
+        })
         // Opened again from Finder or Spotlight: Rune leaves a menu bar app's closed window closed.
         .on_reopen(|s, _, _| {
             if let Some(services) = &s.services {
-                services.handle.open();
+                open(&services.handle);
             }
             true
         })
         .allow_unmodified_shortcuts() // Escape, while there is something to cancel.
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 20.0)), drag_regions: true });
+    let handle = app.handle();
+    let started = handle.clone();
+    app = app.on_ready(move |_| {
+        // Not when macOS started Yono at login, without a window.
+        if started.is_visible() {
+            started.set_dock_icon(true);
+        }
+    });
 
     let pill = app.overlay(
         OverlaySpec::new("yono-pill", pill::SIZE, pill::view)
@@ -83,7 +97,6 @@ fn run() {
     let attached = pill.clone();
     pill.update(move |p, _| p.attach(attached));
 
-    let handle = app.handle();
     let tray = Rc::new(RefCell::new(None));
     if !headless {
         *tray.borrow_mut() = menu_bar(&handle, &state.settings);
@@ -113,15 +126,21 @@ fn run() {
     drop(tray.borrow_mut().take());
 }
 
+/// Shows the window, and Yono in the Dock with it.
+fn open(handle: &AppHandle<Yono>) {
+    handle.set_dock_icon(true);
+    handle.open();
+}
+
 fn menu_bar(handle: &AppHandle<Yono>, settings: &Settings) -> Option<Tray> {
     let handle = handle.clone();
     let spec = TraySpec::new(APP_ID, "Yono", tray_icon(false)).tooltip("Yono").menu(tray_menu(Status::Idle, settings));
     let tray = Tray::new(spec, move |event| match event {
-        TrayEvent::Activate { .. } => handle.open(),
+        TrayEvent::Activate { .. } => open(&handle),
         TrayEvent::Menu(id) => match id.as_str() {
             "dictate" => handle.update(|s, tx| s.toggle(tx)),
             "paste" => handle.update(|s, _| s.paste_last()),
-            "open" => handle.open(),
+            "open" => open(&handle),
             "quit" => handle.quit(),
             id => {
                 if let Some(code) = id.strip_prefix(LANGUAGE).map(str::to_owned) {
