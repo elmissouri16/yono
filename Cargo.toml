@@ -1,6 +1,6 @@
 [package]
 name = "yono"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Local voice dictation: hold a key, speak, and the text lands at your cursor."
 
@@ -43,6 +43,9 @@ category = "public.app-category.productivity"
 resources = ["THIRD_PARTY_NOTICES.md", "vendor/tinyasr/LICENSE"]
 
 [package.metadata.rune.bundle.usage]
+# Not a usage text, but the bundler copies this table into Info.plist as it is. Yono lives in the menu bar and never
+# shows in the Dock; `App::accessory` alone takes effect only after launch.
+LSUIElement = "1"
 NSMicrophoneUsageDescription = "Yono turns what you say into text. Recordings stay on this Mac and are not saved."
 
 [workspace]

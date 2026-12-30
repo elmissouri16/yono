@@ -60,6 +60,13 @@ fn run() {
         .accessory()
         .keep_running()
         .windowless_at_login()
+        // Opened again from Finder or Spotlight: Rune leaves a menu bar app's closed window closed.
+        .on_reopen(|s, _, _| {
+            if let Some(services) = &s.services {
+                services.handle.open();
+            }
+            true
+        })
         .allow_unmodified_shortcuts() // Escape, while there is something to cancel.
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 20.0)), drag_regions: true });
 
