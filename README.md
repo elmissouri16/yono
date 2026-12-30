@@ -6,7 +6,7 @@ Speech is turned into text on your Mac and never leaves it. Yono uses the intern
 - **Hold** to dictate, or **tap** to start and tap again to stop.
 - **Escape** cancels. What was typed while you spoke stays.
 - History, your words, and settings are in the window. Yono itself lives in the menu bar: its icon
-  turns yellow while it listens, a click opens the window, and a right-click shows the menu. Closing the window leaves
+  turns turquoise while it listens, a click opens the window, and a right-click shows the menu. Closing the window leaves
   Yono running, and takes it out of the Dock.
 - You pick when text appears, in Settings: when you finish, sentence by sentence, word by word, or instantly, the moment
   you say it.

@@ -4,6 +4,7 @@
 compile_error!("Yono runs on macOS only for now: src/macos.rs is the part to port.");
 
 mod app;
+mod cloud;
 mod dictionary;
 mod engine;
 mod macos;
@@ -22,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use rune::{App, AppHandle, AppSpec, Chrome, DisplayTarget, MicPermission, OverlayOptions, OverlaySpec, ScreenEdge, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::{App, AppHandle, AppSpec, Chrome, DisplayTarget, MicPermission, OverlayOptions, OverlaySpec, ScreenEdge, Tray, TrayEvent, TrayItem, TraySpec};
 
 use app::{Page, Permissions, Services, Yono};
 use pill::{Mode, Pill};
@@ -126,7 +127,7 @@ fn run() {
                     let what = if listening { "Yono is listening" } else { "Yono" };
                     tray.set_tooltip(what);
                     tray.set_accessibility_label(what);
-                    tray.set_icon(tray_icon(listening)).ok();
+                    tray.set_icon(cloud::icon(listening)).ok();
                 }
             }
         }),
@@ -143,7 +144,7 @@ fn open(handle: &AppHandle<Yono>) {
 
 fn menu_bar(handle: &AppHandle<Yono>, settings: &Settings) -> Option<Tray> {
     let handle = handle.clone();
-    let spec = TraySpec::new(APP_ID, "Yono", tray_icon(false)).tooltip("Yono").menu(tray_menu(Status::Idle, settings));
+    let spec = TraySpec::new(APP_ID, "Yono", cloud::icon(false)).tooltip("Yono").menu(tray_menu(Status::Idle, settings));
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&handle),
         TrayEvent::Menu(id) => match id.as_str() {
@@ -186,35 +187,6 @@ fn tray_menu(status: Status, settings: &Settings) -> Vec<TrayItem> {
     }
     items.extend([TrayItem::action("open", "Open Yono"), TrayItem::action("quit", "Quit Yono")]);
     items
-}
-
-/// Five round bars, the pill in miniature. macOS tints them for the menu bar, except while
-/// listening: then they sit on a bright badge that can't be missed.
-fn tray_icon(listening: bool) -> TrayIcon {
-    const SIZE: usize = 44;
-    const BARS: [f32; 5] = [5.0, 10.0, 14.0, 10.0, 5.0];
-    /// How much of a pixel is inside a rounded box around the centre `(cx, cy)`.
-    fn inside((x, y): (f32, f32), (cx, cy): (f32, f32), (half_w, half_h): (f32, f32), radius: f32) -> f32 {
-        let (dx, dy) = (((x - cx).abs() - half_w + radius).max(0.0), ((y - cy).abs() - half_h + radius).max(0.0));
-        (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
-    }
-    /// `pill::VOICE` in sRGB.
-    const BADGE: [f32; 3] = [247.0, 195.0, 35.0];
-    const INK: f32 = 24.0;
-    let mut pixels = vec![0u8; SIZE * SIZE * 4];
-    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let at = ((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
-        let bars = (0u8..).zip(BARS).map(|(b, half)| inside(at, (8.0 + 7.0 * f32::from(b), 22.0), (2.0, half), 2.0)).fold(0.0, f32::max);
-        if listening {
-            for (value, badge) in pixel.iter_mut().zip(BADGE) {
-                *value = (badge + (INK - badge) * bars) as u8;
-            }
-            pixel[3] = (inside(at, (22.0, 22.0), (22.0, 19.0), 10.0) * 255.0) as u8;
-        } else {
-            pixel[3] = (bars * 255.0) as u8;
-        }
-    }
-    TrayIcon::rgba(SIZE as u32, SIZE as u32, pixels).template(!listening)
 }
 
 /// `yono reach FILE PID...`: how much Yono can read of these apps, without what it says. Accessibility goes by who

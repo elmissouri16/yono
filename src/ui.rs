@@ -7,7 +7,7 @@ use rune::{
 };
 use rune_kit::shell::SidebarRow;
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Keybind, Kit, PaletteSeed, Progress, RadioItem, Select, SelectAppearance, SelectOption, ShortcutRecorder,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Keybind, Kit, PaletteFocus, PaletteSeed, Progress, RadioItem, Select, SelectAppearance, SelectOption, ShortcutRecorder,
     Switch, TextInput, glyphs, shortcut_error_message,
 };
 
@@ -69,17 +69,20 @@ static TRASH: Icon = Icon {
 };
 
 fn kit(dark: bool) -> Kit {
+    // From the app icon: its night blue outline, its white cloud and its sky.
     let seed = if dark {
-        PaletteSeed { bg: oklch(0.2, 0.006, 90.0), fg: oklch(0.95, 0.005, 90.0), accent: oklch(VOICE.0, VOICE.1, VOICE.2) }
+        PaletteSeed { bg: oklch(0.215, 0.028, 262.0), fg: oklch(0.96, 0.008, 220.0), accent: oklch(VOICE.0, VOICE.1, VOICE.2) }
     } else {
-        // The same yellow, deep enough to read on white.
-        PaletteSeed { bg: oklch(0.99, 0.002, 90.0), fg: oklch(0.24, 0.01, 90.0), accent: oklch(0.6, 0.125, 80.0) }
+        // The same turquoise, deep enough to read on white.
+        PaletteSeed { bg: oklch(0.995, 0.003, 200.0), fg: oklch(0.25, 0.03, 225.0), accent: oklch(0.59, 0.102, 200.0) }
     };
-    let mut kit = Kit::from_palette(seed);
+    let mut kit = Kit::from_palette_focus(seed, PaletteFocus::Accent);
+    // Buttons are the sky itself, with the outline's colour on it.
+    (kit.c.bg_contrast, kit.c.text_contrast) = (oklch(VOICE.0, VOICE.1, VOICE.2), oklch(0.22, 0.035, 262.0));
     kit.ty.small = kit.ty.small.lh(16.0); // Hints run over two lines.
-    kit.c.bg_deep = if dark { oklch(0.172, 0.006, 90.0) } else { oklch(0.965, 0.004, 90.0) };
+    kit.c.bg_deep = if dark { oklch(0.18, 0.028, 262.0) } else { oklch(0.955, 0.024, 200.0) };
     if !dark {
-        kit.c.layer_01 = oklch(0.975, 0.003, 90.0);
+        kit.c.layer_01 = oklch(0.978, 0.01, 200.0);
         // The palette gives a switch a knob in the text colour, which reads as a hole on white.
         kit.c.knob = oklch(1.0, 0.0, 0.0);
         kit.c.knob_on = kit.c.knob;
@@ -114,6 +117,8 @@ pub fn view(s: &Yono, cx: &mut Cx<Yono>) -> El {
 }
 
 fn sidebar(s: &Yono, k: &Kit) -> El {
+    let mut lit = k.clone();
+    lit.c.icon_base = k.c.icon_accent;
     let item = |page: Page, key: &str, label: &str, icon: &'static Icon| {
         SidebarRow::new(label)
             .icon(icon)
@@ -126,7 +131,7 @@ fn sidebar(s: &Yono, k: &Kit) -> El {
                     s.load_devices();
                 }
             })
-            .build(k)
+            .build(&lit)
             .key(key)
     };
     col()
