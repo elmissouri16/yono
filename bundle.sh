@@ -4,6 +4,7 @@
 # Without an identity it signs with a key made for this Mac (signing.sh).
 set -e
 cd ${0:h}
+./setup.sh
 rune=target/tools/bin/rune
 if [[ ! -x $rune ]]; then
   rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)

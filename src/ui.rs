@@ -12,8 +12,9 @@ use rune_kit::{
     Switch, TextInput, glyphs, shortcut_error_message,
 };
 
-use crate::app::{Page, Yono};
+use crate::app::{ACCURATE, Fetching, Page, Yono};
 use crate::engine::MOST_WORDS;
+use crate::large;
 use crate::packs::{self, Pack};
 use crate::pill::VOICE;
 use crate::store::{AUTOMATIC, Entry, Settings, Store, Typing};
@@ -373,14 +374,8 @@ fn languages(s: &Yono, k: &Kit) -> El {
         });
         line().key(format!("language-{code}")).child(radio(code, name).build(k)).children(remove)
     }));
-    rows.extend(s.fetching.iter().map(|f| {
-        let code = f.code;
-        line()
-            .key(format!("fetching-{code}"))
-            .child(el().grow(1.0).child(Progress::new(Some(f.part)).label(format!("Downloading {}", packs::name_of(code))).build(k)))
-            .child(text(format!("{:.0} of {}", f.part * megabytes(f.pack), size(f.pack))).font(k.ty.small).color(k.c.text_muted))
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut Yono| s.stop_fetching(code)).build(k).key(format!("stop-{code}")))
-    }));
+    let coming = s.fetching.iter().filter(|f| f.code != ACCURATE);
+    rows.extend(coming.map(|f| downloading(k, f, &format!("Downloading {}", packs::name_of(f.code))).key(format!("fetching-{}", f.code))));
     let chosen = card(k, rows).key("mine").role("radiogroup").label("Language");
 
     let folder = s.services.as_ref().and_then(|s| s.store.as_ref()).map(Store::models);
@@ -449,6 +444,20 @@ fn megabytes(pack: &Pack) -> f32 {
 
 fn size(pack: &Pack) -> String {
     format!("{:.0} MB", megabytes(pack))
+}
+
+/// A download, and a way to stop it.
+fn downloading(k: &Kit, f: &Fetching, what: &str) -> El {
+    let code = f.code;
+    row()
+        .w_full()
+        .min_h(48.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(el().grow(1.0).child(Progress::new(Some(f.part)).label(what).build(k)))
+        .child(text(format!("{:.0} of {}", f.part * megabytes(f.pack), size(f.pack))).font(k.ty.small).color(k.c.text_muted))
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut Yono| s.stop_fetching(code)).build(k).key(format!("stop-{code}")))
 }
 
 // My Words
@@ -644,10 +653,25 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
     };
 
     let line = |title: &str, hint: Option<&str>, control: El| line(k, title, hint, control);
+    let accurate = match s.fetching_large() {
+        Some(f) => downloading(k, f, "More accurate").min_h(72.0),
+        None => {
+            let on = s.settings.accurate;
+            let hint = if on {
+                "English is written by a large model. Turning this off deletes it.".to_owned()
+            } else {
+                format!("About a third fewer mistakes in English. Downloads {} once.", size(&large::PACK))
+            };
+            let control = Switch::new(on).label("More accurate").hide_label().flat().on_toggle(|s: &mut Yono| s.change_accurate()).build(k).key(ACCURATE);
+            let failed = s.fetch_failed.as_ref().filter(|(c, _)| *c == ACCURATE).map(|(_, why)| text(why.clone()).font(k.ty.small).color(k.c.danger.fg).wrap().pb(12.0));
+            col().w_full().child(line("More accurate", Some(&hint), control)).children(failed)
+        }
+    };
     let dictation = [
         line("Shortcut", Some("Hold while you speak, or tap to start and stop."), shortcut),
         line("Microphone", None, microphone),
         line("Text appears", Some(typing_hint), typing),
+        accurate,
         line("Sounds", Some("When Yono starts and stops listening."), switch("sounds", "Sounds", |s| &mut s.sounds)),
     ];
     let writing = [

@@ -27,6 +27,8 @@ pub struct Settings {
     /// The user's languages. Automatic chooses among them.
     pub languages: Vec<String>,
     pub typing: Typing,
+    /// Write English with the large model, which is downloaded for it.
+    pub accurate: bool,
     /// How 0.2 said `BySentence`.
     #[serde(skip_serializing)]
     pub type_live: bool,
@@ -54,6 +56,7 @@ impl Default for Settings {
             language: "en".into(),
             languages: vec!["en".into()],
             typing: Typing::AtEnd,
+            accurate: false,
             type_live: false,
             drop_fillers: true,
             line_breaks: true,

@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Dictates from WAV files through the whole app, without a window, microphone or clipboard.
-# ./check.sh --network also downloads a language and dictates in it.
+# ./check.sh --network also downloads a language and dictates in it, and --large the large model (477 MB).
 cd ${0:h}
 bin=target/debug/yono
 dir=$(mktemp -d)
@@ -34,6 +34,21 @@ run scratch-typed $PWD/tests/fixtures/scratch.wav "[{\"t\":0.3,$tap},{\"t\":2.5,
 if [[ $1 == --network ]]; then
   run download $PWD/tests/fixtures/french.wav "[{\"t\":0.3,\"type\":\"click\",\"key\":\"nav-languages\"},{\"t\":0.6,\"type\":\"click\",\"key\":\"find-language\"},{\"t\":0.8,\"type\":\"type\",\"text\":\"fren\"},{\"t\":1.2,\"type\":\"click\",\"key\":\"add-fr\"},{\"t\":1.4,\"type\":\"wait\",\"key\":\"language-fr\",\"wait_s\":60},{\"t\":1.6,$tap},{\"t\":2.4,$tap},{\"t\":2.6,\"type\":\"click\",\"key\":\"nav-history\"},{\"t\":2.8,$got,\"wait_s\":20}]" &
 fi
+if [[ $1 == --large ]]; then
+  settings="$(click 0.3 nav-settings),$(click 0.6 accurate)"
+  run large $PWD/tests/fixtures/names.wav "[$settings,{\"t\":1,\"type\":\"wait\",\"key\":\"accurate\",\"wait_s\":900}]"
+  fetched=$(<$dir/large.exit)
+  run large $PWD/tests/fixtures/names.wav "[{\"t\":0.3,$tap},{\"t\":1,$tap},{\"t\":1.2,$got,\"wait_s\":20}]"
+  # Again with the model there, which deletes it.
+  ls $dir/large/models > $dir/large.before
+  cp -cR $dir/large $dir/large-off
+  run large-off "" "[$settings,{\"t\":1.5,\"type\":\"wait\",\"key\":\"accurate\",\"wait_s\":5}]" &
+  run large-stop "" "[$settings,$(click 3 stop-accurate),{\"t\":4,\"type\":\"wait\",\"key\":\"accurate\",\"wait_s\":5}]" &
+  # Yono ends while it loads, and in the middle of a download.
+  cp -cR $dir/large $dir/large-early
+  run large-early "" "[{\"t\":0.2,\"type\":\"wait\",\"key\":\"nav-history\",\"wait_s\":5}]" &
+  run large-quit "" "[$settings,{\"t\":3,\"type\":\"wait\",\"key\":\"stop-accurate\",\"wait_s\":5}]" &
+fi
 wait
 
 failed=0
@@ -51,5 +66,13 @@ check "and not with the switch off" 'grep -q "We deploy" $dir/screen-off/history
 check "scratch that deletes a sentence" 'grep -q "\"text\": \"Let.s meet on Monday" $dir/scratch/history.json'
 check "and one that was typed already" 'grep -q "\"text\": \"Let.s meet on Monday" $dir/scratch-typed/history.json'
 [[ $1 == --network ]] && check "a downloaded language works" 'grep -qi "réunion" $dir/download/history.json && grep -q "\"auto\"" $dir/download/settings.json'
+if [[ $1 == --large ]]; then
+  check "the large model is downloaded and writes" 'grep -q "\"accurate\": true" $dir/large/settings.json && grep -q "Coolify and Umbroll" $dir/large/history.json'
+  check "and doesn't keep Yono from quitting" '[[ $fetched$(<$dir/large.exit)$(<$dir/large-early.exit)$(<$dir/large-off.exit) == 0000 ]]'
+  check "and deleted" '[[ -s $dir/large.before && -z "$(ls $dir/large-off/models)" ]] && grep -q "\"accurate\": false" $dir/large-off/settings.json'
+  check "a stopped download leaves nothing" '[[ $(<$dir/large-stop.exit) == 0 && -z "$(ls $dir/large-stop/models)" ]]'
+  check "and one Yono quit during ends too" '[[ $(<$dir/large-quit.exit) == 0 ]] && ! pgrep -qf "curl.*parakeet"'
+fi
+rm -f $dir/large*/models/*(N)
 (( failed )) && print "Logs: $dir"
 exit $failed

@@ -21,6 +21,12 @@ pub fn join<'a>(words: impl IntoIterator<Item = (&'a str, bool)>) -> String {
     out.trim().to_owned()
 }
 
+/// Whether two words differ only in capitals and marks.
+pub fn same(a: &str, b: &str) -> bool {
+    let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    bare(a) == bare(b)
+}
+
 /// Adds `more` after `out`, with a space between them where the writing uses one.
 pub fn append(out: &mut String, more: &str) {
     if more.is_empty() {

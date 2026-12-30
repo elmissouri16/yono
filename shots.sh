@@ -5,7 +5,7 @@ out=${1:-target/shots}
 mkdir -p $out
 bin=target/debug/yono
 for theme in light dark; do
-  for scene in history languages languages-one languages-fetching first-run half-allowed shortcut-refused words replacements settings settings-menu; do
+  for scene in history languages languages-one languages-fetching first-run half-allowed shortcut-refused words replacements settings settings-menu settings-fetching settings-failed settings-accurate; do
     $bin --snap $out/$scene-$theme.png --scene $scene --theme $theme --settle > /dev/null &
   done
   $bin --snap $out/empty-$theme.png --theme $theme --settle > /dev/null &

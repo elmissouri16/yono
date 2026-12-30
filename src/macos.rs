@@ -71,7 +71,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-    fn CC_SHA1(data: *const c_void, length: u32, digest: *mut u8) -> *mut u8;
+    fn CC_SHA1_Init(sum: *mut Sha1) -> i32;
+    fn CC_SHA1_Update(sum: *mut Sha1, data: *const c_void, length: u32) -> i32;
+    fn CC_SHA1_Final(digest: *mut u8, sum: *mut Sha1) -> i32;
 }
 
 /// Runs the calling thread on the fast cores: someone is waiting for its answer.
@@ -581,11 +583,31 @@ pub fn play(name: &'static str) {
     sounds.send(name).ok();
 }
 
-pub fn sha1(bytes: &[u8]) -> [u8; 20] {
-    let mut digest = [0; 20];
-    // SAFETY: reads `bytes` and writes the 20 bytes of a SHA-1 digest.
-    unsafe { CC_SHA1(bytes.as_ptr().cast(), bytes.len() as u32, digest.as_mut_ptr()) };
-    digest
+/// A SHA-1 checksum, as `CC_SHA1_CTX`.
+#[repr(C)]
+pub struct Sha1([u32; 24]);
+
+impl Sha1 {
+    pub fn new() -> Self {
+        let mut sum = Self([0; 24]);
+        // SAFETY: `sum` is laid out as the function expects.
+        unsafe { CC_SHA1_Init(&mut sum) };
+        sum
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(1 << 30) {
+            // SAFETY: reads `part`, and `new` made the rest ready.
+            unsafe { CC_SHA1_Update(self, part.as_ptr().cast(), part.len() as u32) };
+        }
+    }
+
+    pub fn hex(mut self) -> String {
+        let mut digest = [0; 20];
+        // SAFETY: writes the 20 bytes of a SHA-1 digest.
+        unsafe { CC_SHA1_Final(digest.as_mut_ptr(), &mut self) };
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 #[cfg(test)]

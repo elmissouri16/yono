@@ -1,13 +1,17 @@
 //! Which language is in which speech model, and fetching the models that don't ship with Yono.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::macos::sha1;
+use crate::large;
+use crate::macos::Sha1;
 
+/// The large model, as its authors' weights were converted for transcribe.cpp.
+const LARGE: &str = "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b175ace04f5a89d379c79e2518c0d065b25";
 /// tinyasr's models, at the commit `vendor/tinyasr` was copied from.
 const SOURCE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models";
 
@@ -15,7 +19,7 @@ pub struct Pack {
     pub name: &'static str,
     pub bytes: u64,
     /// The file's id in git, which is a checksum of it.
-    blob: &'static str,
+    pub blob: &'static str,
     /// Codes as the model names them, and what to call them.
     pub languages: &'static [(&'static str, &'static str)],
 }
@@ -250,6 +254,14 @@ pub fn bundled(pack: &Pack) -> bool {
     pack.name == PACKS[0].name
 }
 
+fn file(pack: &Pack) -> String {
+    format!("{}.{}", pack.name, if pack.name == large::PACK.name { "gguf" } else { "tzf.gz" })
+}
+
+fn url(pack: &Pack) -> String {
+    format!("{}/{}", if pack.name == large::PACK.name { LARGE } else { SOURCE }, file(pack))
+}
+
 /// The pack that has `code`.
 pub fn of(code: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| p.languages.iter().any(|(c, _)| *c == code))
@@ -272,7 +284,7 @@ pub struct Folder(pub PathBuf);
 
 impl Folder {
     pub fn path(&self, pack: &Pack) -> PathBuf {
-        self.0.join(format!("{}.tzf.gz", pack.name))
+        self.0.join(file(pack))
     }
     pub fn has(&self, pack: &Pack) -> bool {
         bundled(pack) || self.path(pack).is_file()
@@ -292,12 +304,21 @@ impl Folder {
 
 /// A download under way. Dropping it stops the download.
 pub struct Download {
-    child: Arc<Mutex<Option<Child>>>,
+    curl: Arc<Mutex<Curl>>,
+}
+
+#[derive(Default)]
+struct Curl {
+    child: Option<Child>,
+    /// Maybe before it began.
+    stopped: bool,
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        if let Some(child) = self.child.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        let mut curl = self.curl.lock().unwrap_or_else(PoisonError::into_inner);
+        curl.stopped = true;
+        if let Some(child) = curl.child.as_mut() {
             child.kill().ok();
         }
     }
@@ -306,15 +327,15 @@ impl Drop for Download {
 impl Download {
     /// For a picture of one.
     pub fn sample() -> Self {
-        Self { child: Arc::default() }
+        Self { curl: Arc::default() }
     }
 }
 
 /// Fetches `pack` with the system's `curl`. `progress` gets 0 to 1. `done` runs once, with an error
 /// when the download was stopped.
 pub fn download(folder: &Folder, pack: &'static Pack, progress: impl Fn(f32) + Send + 'static, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Download {
-    let child = Arc::new(Mutex::new(None));
-    let (slot, target) = (child.clone(), folder.path(pack));
+    let curl: Arc<Mutex<Curl>> = Arc::default();
+    let (slot, target) = (curl.clone(), folder.path(pack));
     std::thread::spawn(move || {
         // Its own name: a stopped download may still be tidying up when the next one starts.
         static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -325,42 +346,67 @@ pub fn download(folder: &Folder, pack: &'static Pack, progress: impl Fn(f32) + S
         }
         done(result);
     });
-    Download { child }
+    Download { curl }
 }
 
-fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Option<Child>>, progress: impl Fn(f32)) -> Result<(), String> {
+fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -> Result<(), String> {
+    let unsaved = |e: std::io::Error| format!("Couldn't save it: {e}.");
     if let Some(dir) = part.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save it: {e}."))?;
+        std::fs::create_dir_all(dir).map_err(unsaved)?;
     }
-    let child = Command::new("/usr/bin/curl")
-        .args(["--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--retry", "2", "--output"])
-        .arg(part)
-        .arg(format!("{SOURCE}/{}.tzf.gz", pack.name))
+    let mut out = std::fs::File::create(part).map_err(unsaved)?;
+    // Through a pipe, so that curl ends with Yono.
+    let mut child = Command::new("/usr/bin/curl")
+        .args(["--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15"])
+        // No byte for a minute: the connection is gone.
+        .args(["--speed-limit", "1", "--speed-time", "60"])
+        .arg(url(pack))
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Couldn't start the download: {e}."))?;
-    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
-    let status = loop {
-        std::thread::sleep(Duration::from_millis(120));
-        progress(std::fs::metadata(part).map_or(0.0, |m| m.len() as f32 / pack.bytes as f32).min(1.0));
-        match slot.lock().unwrap_or_else(PoisonError::into_inner).as_mut().map(Child::try_wait) {
-            Some(Ok(Some(status))) => break status,
-            Some(Ok(None)) => {}
-            _ => return Err("The download stopped.".into()),
+    let mut download = child.stdout.take().ok_or("Couldn't start the download.")?;
+    {
+        let mut curl = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if curl.stopped {
+            child.kill().ok();
+        }
+        curl.child = Some(child);
+    }
+    let (mut sum, mut got, mut told) = (git_blob(pack.bytes), 0, Instant::now());
+    let mut buffer = vec![0; 1 << 16];
+    let saved = loop {
+        match download.read(&mut buffer) {
+            Ok(0) | Err(_) => break Ok(()),
+            Ok(n) => {
+                if let Err(e) = out.write_all(&buffer[..n]) {
+                    break Err(unsaved(e));
+                }
+                sum.add(&buffer[..n]);
+                got += n as u64;
+            }
+        }
+        if told.elapsed() > Duration::from_millis(120) {
+            told = Instant::now();
+            progress((got as f32 / pack.bytes as f32).min(1.0));
         }
     };
-    if !status.success() {
+    // Closed before waiting for curl, which otherwise waits for us when the disk is full.
+    drop(download);
+    let status = slot.lock().unwrap_or_else(PoisonError::into_inner).child.as_mut().map(Child::wait);
+    saved?;
+    if !matches!(status, Some(Ok(status)) if status.success()) {
         return Err("The download failed. Check your connection and try again.".into());
     }
-    let bytes = std::fs::read(part).map_err(|e| format!("Couldn't read the download: {e}."))?;
-    if git_blob(&bytes) == pack.blob { Ok(()) } else { Err("The download was damaged. Try again.".into()) }
+    if sum.hex() == pack.blob { Ok(()) } else { Err("The download was damaged. Try again.".into()) }
 }
 
-fn git_blob(bytes: &[u8]) -> String {
-    let mut all = format!("blob {}\0", bytes.len()).into_bytes();
-    all.extend_from_slice(bytes);
-    sha1(&all).iter().map(|b| format!("{b:02x}")).collect()
+/// Git's checksum of a file of `bytes`, before its content.
+fn git_blob(bytes: u64) -> Sha1 {
+    let mut sum = Sha1::new();
+    sum.add(format!("blob {bytes}\0").as_bytes());
+    sum
 }
 
 #[cfg(test)]
@@ -384,7 +430,12 @@ mod tests {
 
     #[test]
     fn checksums_match_git() {
-        assert_eq!(git_blob(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
-        assert_eq!(git_blob(include_bytes!("../assets/models/en-ru-uk.tzf.gz")), PACKS[0].blob);
+        let of = |bytes: &[u8]| {
+            let mut sum = git_blob(bytes.len() as u64);
+            bytes.chunks(1000).for_each(|part| sum.add(part));
+            sum.hex()
+        };
+        assert_eq!(of(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
+        assert_eq!(of(include_bytes!("../assets/models/en-ru-uk.tzf.gz")), PACKS[0].blob);
     }
 }

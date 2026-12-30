@@ -14,6 +14,7 @@ use crate::engine::{Engine, Heard, MOST_WORDS, Progress, Request};
 use crate::dictionary;
 use crate::macos::{self, Inserted, Last, Paster, Piece};
 use crate::mic::Take;
+use crate::large;
 use crate::packs::{self, Download, Pack};
 use crate::pill::{Mode, Pill};
 use crate::screen::{self, Seen};
@@ -83,7 +84,10 @@ struct Dictation {
     typed: Typed,
 }
 
-/// A language on its way.
+/// What stands for the large model where the others have their language.
+pub const ACCURATE: &str = "accurate";
+
+/// A language on its way, or the large model.
 pub struct Fetching {
     pub code: &'static str,
     pub pack: &'static Pack,
@@ -96,7 +100,7 @@ pub struct Fetching {
 impl Fetching {
     /// For `--scene`.
     pub fn sample(code: &'static str, part: f32) -> Self {
-        let pack = packs::of(code).expect("a known language");
+        let pack = if code == ACCURATE { &large::PACK } else { packs::of(code).expect("a known language") };
         Self { code, pack, part, id: 0, _download: Download::sample() }
     }
 }
@@ -109,7 +113,7 @@ pub struct Yono {
     pub search: TextEdit,
     pub language_search: TextEdit,
     pub fetching: Vec<Fetching>,
-    /// The language that couldn't be downloaded, and why.
+    /// The language that couldn't be downloaded, and why. Or why the large model couldn't, or doesn't work.
     pub fetch_failed: Option<(&'static str, String)>,
     pub new_word: TextEdit,
     pub new_from: TextEdit,
@@ -465,10 +469,14 @@ impl Yono {
     /// Adds a language, downloading its model first when it isn't here yet.
     pub fn add_language(&mut self, code: &'static str) {
         let Some(pack) = packs::of(code) else { return };
+        self.fetch(code, pack);
+    }
+
+    fn fetch(&mut self, code: &'static str, pack: &'static Pack) {
         self.fetch_failed = None;
         let Some(folder) = self.store().map(Store::models) else { return };
         if folder.has(pack) {
-            return self.use_language(code);
+            return self.use_model(code);
         }
         if self.fetching.iter().any(|f| f.code == code) {
             return;
@@ -496,13 +504,52 @@ impl Yono {
         let Some(i) = self.fetching.iter().position(|f| f.id == id) else { return };
         let code = self.fetching.remove(i).code;
         match result {
-            Ok(()) => self.use_language(code),
+            Ok(()) => self.use_model(code),
             Err(message) => self.fetch_failed = Some((code, message)),
         }
     }
 
     pub fn stop_fetching(&mut self, code: &str) {
         self.fetching.retain(|f| f.code != code);
+    }
+
+    fn use_model(&mut self, code: &'static str) {
+        if code == ACCURATE {
+            self.change(|s| s.accurate = true);
+            self.load_large();
+        } else {
+            self.use_language(code);
+        }
+    }
+
+    pub fn fetching_large(&self) -> Option<&Fetching> {
+        self.fetching.iter().find(|f| f.code == ACCURATE)
+    }
+
+    /// Downloads the large model and uses it, or stops and deletes it.
+    pub fn change_accurate(&mut self) {
+        if self.settings.accurate {
+            self.change(|s| s.accurate = false);
+            self.fetch_failed = None;
+            self.load_large();
+            if let Some(store) = self.store() {
+                store.models().remove(&large::PACK);
+            }
+        } else {
+            self.fetch(ACCURATE, &large::PACK);
+        }
+    }
+
+    /// Tells the engine about the large model, or to let go of it.
+    pub fn load_large(&self) {
+        let Some(services) = &self.services else { return };
+        let Some(store) = &services.store else { return };
+        let file = self.settings.accurate.then(|| store.models().path(&large::PACK));
+        let handle = services.handle.clone();
+        services.engine.use_large(file, move |why| {
+            eprintln!("yono: the large model can't be used: {why}");
+            handle.update(|s, _| s.fetch_failed = Some((ACCURATE, "It doesn't work on this Mac now. Yono uses the small one.".into())));
+        });
     }
 
     /// With a second language, Yono starts telling them apart by itself.

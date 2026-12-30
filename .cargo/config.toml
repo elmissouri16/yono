@@ -1,0 +1,5 @@
+[env]
+# Builds transcribe.cpp. ./setup.sh puts it there.
+CMAKE = { value = "target/tools/bin/cmake", relative = true }
+# The oldest macOS that Yono opens on (see Info.plist), for the C++ parts too.
+MACOSX_DEPLOYMENT_TARGET = "13.0"

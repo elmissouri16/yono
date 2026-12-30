@@ -7,6 +7,7 @@ mod app;
 mod cloud;
 mod dictionary;
 mod engine;
+mod large;
 mod macos;
 mod memory;
 mod mic;
@@ -52,11 +53,13 @@ fn main() -> ExitCode {
 fn run() {
     let headless = rune::is_headless();
     let store = (!headless || std::env::var_os("YONO_DATA_DIR").is_some()).then(Store::open);
-    let settings = store.as_ref().and_then(Store::settings).unwrap_or_default();
+    let mut settings = store.as_ref().and_then(Store::settings).unwrap_or_default();
     let history = store.as_ref().map(Store::history).unwrap_or_default();
     let first = settings.languages.iter().find(|l| settings.language == store::AUTOMATIC || **l == settings.language).cloned().unwrap_or_default();
     let models = store.as_ref().map_or_else(|| packs::Folder("/nonexistent".into()), Store::models);
     models.tidy();
+    // Someone deleted it to make room.
+    settings.accurate &= models.has(&large::PACK);
     let mut state = Yono::new(settings, history);
 
     let spec = AppSpec::<Yono> {
@@ -132,6 +135,7 @@ fn run() {
             }
         }),
     });
+    state.load_large();
     app.with_state(state).run();
     drop(tray.borrow_mut().take());
 }
@@ -206,31 +210,38 @@ fn reach(args: impl Iterator<Item = String>) -> ExitCode {
     if std::fs::write(file, out).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// `yono transcribe FILE... [--language ru | --language en,ru] [--words Yono,Rune] [--screen TEXTFILE]`
+/// `yono transcribe FILE... [--language ru | --language en,ru] [--words Yono,Rune] [--screen TEXTFILE] [--accurate]`
 fn transcribe(args: impl Iterator<Item = String>) -> ExitCode {
     let (mut files, mut language, mut words, mut seen) = (Vec::new(), "en".to_owned(), Vec::new(), screen::Seen::new());
-    let mut args = args;
+    let (mut args, mut accurate) = (args, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--language" => language = args.next().unwrap_or(language),
             "--words" => words = args.next().unwrap_or_default().split(',').map(|w| w.trim().to_owned()).collect(),
             "--screen" => seen.extend(args.next().and_then(|f| std::fs::read_to_string(f).ok()).map(|text| (text, 1.0))),
+            "--accurate" => accurate = true,
             _ => files.push(arg),
         }
     }
     if files.is_empty() {
-        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE] [--words WORD,WORD] [--screen TEXTFILE]");
+        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE] [--words WORD,WORD] [--screen TEXTFILE] [--accurate]");
         return ExitCode::from(2);
     }
     let run = || -> Result<(), String> {
         let languages: Vec<String> = language.split(',').map(str::to_owned).collect();
-        let mut models = engine::Library::new(Store::open().models());
+        let folder = Store::open().models();
+        let mut large = accurate.then(|| engine::read_large(&folder.path(&large::PACK))).transpose()?;
+        let mut models = engine::Library::new(folder);
         for file in &files {
             let samples = mic::read_wav(file)?;
             let spoken = if languages.len() > 1 { models.detect(&samples, &languages)? } else { Some(language.clone()) };
             let transcribe = |l: String| {
                 let model = models.get(&l)?;
-                engine::transcribe(&model, &samples, &l, &names::Names::new(&words, &seen, &model, &l))
+                let names = names::Names::new(&words, &seen, &model, &l);
+                match &mut large {
+                    Some(large) if l == large::LANGUAGE => large.transcribe(&samples, &names),
+                    _ => engine::transcribe(&model, &samples, &l, &names),
+                }
             };
             let text = spoken.map(transcribe).transpose()?;
             println!("{}", text.unwrap_or_default());
@@ -281,6 +292,18 @@ const SCENES: &[Scene<Yono>] = &[
         s.fetch_failed = Some(("ja", "The download failed. Check your connection and try again.".into()));
     }),
     ("settings", |s| s.page = Page::Settings),
+    ("settings-fetching", |s| {
+        s.page = Page::Settings;
+        s.fetching.push(app::Fetching::sample(app::ACCURATE, 0.42));
+    }),
+    ("settings-failed", |s| {
+        s.page = Page::Settings;
+        s.fetch_failed = Some((app::ACCURATE, "The download failed. Check your connection and try again.".into()));
+    }),
+    ("settings-accurate", |s| {
+        s.page = Page::Settings;
+        s.settings.accurate = true;
+    }),
     ("settings-menu", |s| {
         s.page = Page::Settings;
         s.settings.typing = store::Typing::Instant;

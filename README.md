@@ -1,7 +1,8 @@
 # Yono
 
 Local voice dictation for the Mac. Hold **⌥ Space**, speak, let go, and the text lands in the app you're using.
-Speech is turned into text on your Mac and never leaves it. Yono uses the internet only to download a language you ask for, from GitHub.
+Speech is turned into text on your Mac and never leaves it. Yono uses the internet only to download
+a language you ask for, from GitHub, or the large model, from Hugging Face.
 
 - **Hold** to dictate, or **tap** to start and tap again to stop.
 - **Escape** cancels. What was typed while you spoke stays.
@@ -12,6 +13,8 @@ Speech is turned into text on your Mac and never leaves it. Yono uses the intern
   you say it.
 - 89 languages and variants. English, Russian and Ukrainian are built in; the others are downloaded once (30 to 40 MB)
   under **Languages**. With more than one, Yono hears which one you speak.
+- **More accurate**, in Settings, writes English with a large model: about a third fewer mistakes. It is downloaded once
+  (477 MB) and deleted when you turn it off. Other languages stay as they are.
 - Names and terms you add under **My Words** are listened for. What Yono still gets wrong, **Replacements** puts
   right.
 - Names in the window you write in are listened for too. Yono reads its text when you start talking, uses it for that one
@@ -23,13 +26,15 @@ Speech is turned into text on your Mac and never leaves it. Yono uses the intern
   before the cursor.
 - In the middle of a sentence, Yono starts without a capital letter and ends without a full stop.
 
-Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr).
+Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr). The large model is NVIDIA's
+[Parakeet](https://huggingface.co/nvidia/parakeet-unified-en-0.6b), run by [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 
 ## Build and run
 
 Needs a Mac and Rust ([rustup](https://rustup.rs) picks the right version by itself).
 
 ```sh
+./setup.sh              # once: gets cmake into target/tools, which the large model's engine is built with
 ./bundle.sh             # builds target/bundle/Yono.app
 open target/bundle/Yono.app
 ```
@@ -49,10 +54,11 @@ away to make room.
 
 ```sh
 cargo test      # logic, clipboard and a real transcription
-./check.sh      # dictates WAV files through the whole app, without a window or microphone (--network: also downloads French)
+./check.sh      # dictates WAV files through the whole app, without a window or microphone (--network: also downloads French, --large: the large model)
 ./shots.sh      # renders every screen to target/shots
-target/debug/yono transcribe FILE.wav --language en,ru
+target/debug/yono transcribe FILE.wav --language en,ru     # or --accurate, with the large model
 cargo test --release speed -- --ignored --nocapture   # how fast it is here
+YONO_LARGE=FILE.gguf cargo test the_large_model -- --ignored   # typing with the large model
 ```
 
 Settings and history are in `~/Library/Application Support/Yono`. Recordings are never written to disk.
