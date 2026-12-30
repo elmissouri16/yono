@@ -10,4 +10,4 @@ if [[ ! -x $rune ]]; then
   cargo install --quiet --locked --git https://github.com/anomalyco/rune --rev $rev --root target/tools rune-cli
 fi
 [[ "$*" == *--sign-identity* ]] || { ./signing.sh; set -- --sign-identity "Yono Local Signing" "$@" }
-$rune bundle --out-dir target/bundle --entitlements assets/Yono.entitlements "$@"
+$rune bundle --no-default-features --out-dir target/bundle --entitlements assets/Yono.entitlements "$@"

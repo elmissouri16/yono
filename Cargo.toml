@@ -1,13 +1,39 @@
 [package]
 name = "yono"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Local voice dictation: hold a key, speak, and the text lands at your cursor."
 
+[features]
+default = ["devtools"]
+# What check.sh and shots.sh run on. bundle.sh leaves it out.
+devtools = ["rune/devtools"]
+
 [dependencies]
 # Rune is pre-release: keep every Rune crate on this one rev.
-rune = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
+# Only the parts of Rune that Yono uses.
+rune = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80", default-features = false, features = [
+    "a11y-tree",
+    "aat",
+    "accessibility",
+    "autohint",
+    "desktop-shell",
+    "embedded-fonts",
+    "icons",
+    "layer-effects",
+    "macos-media",
+    "macos-standard-menus",
+    "metal-backend",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80", default-features = false, features = ["extra-widgets", "menu", "shell-layout"] }
 rune-audio = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
 tinyasr = { path = "vendor/tinyasr" }
 flate2 = "1"
@@ -31,8 +57,17 @@ debug = "line-tables-only"
 debug = false
 opt-level = 1
 
+# Rune is most of the code, and small matters more than fast there. Not in the speech engine: with `lto`, this
+# opt-level reaches it too, and it takes 40% longer.
 [profile.release]
+opt-level = "s"
 strip = true
+
+[profile.release.package.tinyasr]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
 
 [package.metadata.rune.bundle]
 name = "Yono"
