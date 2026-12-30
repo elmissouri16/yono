@@ -232,6 +232,12 @@ pub fn replace(text: &str, rules: &[Replacement]) -> String {
     out
 }
 
+/// Rules that write "GitHub" and "Claude Code" with the capitals the user gave them. Whether "Swift" is a name or
+/// just quick, the model tells better.
+pub fn spellings(words: &[String]) -> impl Iterator<Item = Replacement> {
+    words.iter().filter(|w| w.chars().skip(1).any(char::is_uppercase)).map(|w| Replacement { from: w.clone(), to: w.clone() })
+}
+
 /// Bytes of `text` that `phrase` matches at its start, if a word ends there.
 fn match_len(text: &str, phrase: &str) -> Option<usize> {
     let mut chars = text.char_indices();
@@ -277,6 +283,13 @@ mod tests {
     fn longest_rule_wins_and_nothing_is_replaced_twice() {
         let r = rules(&[("new", "old"), ("new york", "NYC new"), ("  ", "x")]);
         assert_eq!(replace("new york is new", &r), "NYC new is old");
+    }
+
+    #[test]
+    fn my_words_keep_their_capitals() {
+        let words = ["GitHub", "tinyasr", "Claude Code", "Swift"].map(str::to_owned);
+        let rules: Vec<_> = spellings(&words).collect();
+        assert_eq!(replace("Tinyasr is on github. Claude code's swift.", &rules), "Tinyasr is on GitHub. Claude Code's swift.");
     }
 
     #[test]

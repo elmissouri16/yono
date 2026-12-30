@@ -1,4 +1,4 @@
-//! The window: History, Replacements and Settings.
+//! The window: History, Languages, My Words, Replacements and Settings.
 
 use std::borrow::Cow;
 
@@ -12,6 +12,7 @@ use rune_kit::{
 };
 
 use crate::app::{Page, Yono};
+use crate::engine::MOST_WORDS;
 use crate::packs::{self, Pack};
 use crate::pill::VOICE;
 use crate::store::{AUTOMATIC, Entry, Settings, Store, Typing};
@@ -49,6 +50,11 @@ static GLOBE: Icon = Icon {
     view: 16.0,
     body: r#"<g stroke="currentColor" stroke-width="1.2" fill="none"><circle cx="8" cy="8" r="5.4"/><ellipse cx="8" cy="8" rx="2.3" ry="5.4"/><path d="M2.6 8H13.4"/></g>"#,
 };
+static WORDS: Icon = Icon {
+    name: "yono-words",
+    view: 16.0,
+    body: r#"<path d="M2.5 11.5L5.75 3.5L9 11.5M3.6 8.8H7.9M11 5H13.5M11 8.25H13.5M11 11.5H13.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
 static SLIDERS: Icon = Icon {
     name: "yono-sliders",
     view: 16.0,
@@ -85,6 +91,7 @@ pub fn view(s: &Yono, cx: &mut Cx<Yono>) -> El {
     let (title, action, body) = match s.page {
         Page::History => ("History", (!s.history.is_empty()).then(|| search(s, &k)), history(s, &k)),
         Page::Languages => ("Languages", None, languages(s, &k)),
+        Page::Words => ("My Words", None, words(s, &k)),
         Page::Replacements => ("Replacements", None, replacements(s, &k)),
         Page::Settings => ("Settings", None, settings(s, &k, &mut layer)),
     };
@@ -132,6 +139,7 @@ fn sidebar(s: &Yono, k: &Kit) -> El {
         .child(el().h(52.0).w_full().window_drag())
         .child(item(Page::History, "nav-history", "History", &HISTORY))
         .child(item(Page::Languages, "nav-languages", "Languages", &GLOBE))
+        .child(item(Page::Words, "nav-words", "My Words", &WORDS))
         .child(item(Page::Replacements, "nav-replacements", "Replacements", &SWAP))
         .child(item(Page::Settings, "nav-settings", "Settings", &SLIDERS))
         .child(el().grow(1.0))
@@ -426,6 +434,64 @@ fn size(pack: &Pack) -> String {
     format!("{:.0} MB", megabytes(pack))
 }
 
+// My Words
+
+fn words(s: &Yono, k: &Kit) -> El {
+    let mine = &s.settings.words;
+    let full = mine.len() >= MOST_WORDS;
+    let ready = !s.new_word.text.trim().is_empty();
+    let add = row()
+        .key("add-word-row")
+        .w_full()
+        .h(52.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            el().grow(1.0).child(
+                TextInput::new(&s.new_word)
+                    .label("Add a word or name")
+                    .placeholder("Add a word or name")
+                    .width(None)
+                    .on_edit(|s: &mut Yono| &mut s.new_word)
+                    .on_submit(|s: &mut Yono, _: &mut Tx| s.add_words())
+                    .build(k)
+                    .key("word"),
+            ),
+        )
+        .child(Button::new("Add").variant(ButtonVariant::Contrast).disabled(!ready).on_press(|s: &mut Yono| s.add_words()).build(k).key("add-word"));
+    let rows = mine.iter().map(|word| {
+        let removed = word.clone();
+        row()
+            .key(format!("word-{word}"))
+            .w_full()
+            .h(44.0)
+            .gap(12.0)
+            .center_y()
+            .child(text(word.clone()).font(k.ty.body).color(k.c.text_base).truncate().grow(1.0))
+            .child(
+                IconButton::new(&TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .label(format!("Delete {word}"))
+                    .on_press(move |s: &mut Yono| s.change(|s| s.words.retain(|w| *w != removed)))
+                    .build(k),
+            )
+    });
+    let hint = if full {
+        format!("That's {MOST_WORDS}, the most Yono can listen for. Delete one to add another.")
+    } else {
+        "Names and terms you say often. Yono listens for them while you speak.".into()
+    };
+    page("words", k,
+        col()
+            .w_full()
+            .px(28.0)
+            .pb(24.0)
+            .gap(16.0)
+            .child(text(hint).font(k.ty.body).color(k.c.text_muted).wrap())
+            .child(card(k, std::iter::once(add).chain(rows)).key("my-words")),
+    )
+}
+
 // Replacements
 
 fn replacements(s: &Yono, k: &Kit) -> El {
@@ -482,7 +548,7 @@ fn replacements(s: &Yono, k: &Kit) -> El {
             .px(28.0)
             .pb(24.0)
             .gap(16.0)
-            .child(text("Fix names and terms Yono gets wrong.").font(k.ty.body).color(k.c.text_muted).wrap())
+            .child(text("When Yono still gets something wrong, have it write something else.").font(k.ty.body).color(k.c.text_muted).wrap())
             .child(card(k, std::iter::once(add).chain(rules)).key("rules")),
     )
 }

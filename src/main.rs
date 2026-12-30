@@ -189,15 +189,19 @@ fn tray_icon(listening: bool) -> TrayIcon {
     TrayIcon::rgba(SIZE as u32, SIZE as u32, pixels).template(!listening)
 }
 
-/// `yono transcribe FILE... [--language ru | --language en,ru]`
+/// `yono transcribe FILE... [--language ru | --language en,ru] [--words Yono,Rune]`
 fn transcribe(args: impl Iterator<Item = String>) -> ExitCode {
-    let (mut files, mut language) = (Vec::new(), "en".to_owned());
+    let (mut files, mut language, mut words) = (Vec::new(), "en".to_owned(), Vec::new());
     let mut args = args;
     while let Some(arg) = args.next() {
-        if arg == "--language" { language = args.next().unwrap_or(language) } else { files.push(arg) }
+        match arg.as_str() {
+            "--language" => language = args.next().unwrap_or(language),
+            "--words" => words = args.next().unwrap_or_default().split(',').map(|w| w.trim().to_owned()).collect(),
+            _ => files.push(arg),
+        }
     }
     if files.is_empty() {
-        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE]");
+        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE] [--words WORD,WORD]");
         return ExitCode::from(2);
     }
     let run = || -> Result<(), String> {
@@ -206,7 +210,7 @@ fn transcribe(args: impl Iterator<Item = String>) -> ExitCode {
         for file in &files {
             let samples = mic::read_wav(file)?;
             let spoken = if languages.len() > 1 { models.detect(&samples, &languages)? } else { Some(language.clone()) };
-            let text = spoken.map(|l| engine::transcribe(&*models.get(&l)?, &samples, &l)).transpose()?;
+            let text = spoken.map(|l| engine::transcribe(&*models.get(&l)?, &samples, &l, &words)).transpose()?;
             println!("{}", text.unwrap_or_default());
         }
         Ok(())
@@ -234,6 +238,10 @@ const SCENES: &[Scene<Yono>] = &[
     ("shortcut-refused", |s| {
         sample(s);
         s.shortcut_refused = Some("Hex already uses it.".into());
+    }),
+    ("words", |s| {
+        s.page = Page::Words;
+        s.settings.words = ["Claude Code", "Coolify", "Kubernetes", "PostgreSQL"].map(str::to_owned).to_vec();
     }),
     ("replacements", |s| {
         sample(s);

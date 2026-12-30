@@ -9,7 +9,7 @@ use rune::{
 use rune::privacy::Permission;
 use rune_kit::ShortcutRecorderState;
 
-use crate::engine::{Engine, Heard, Progress, Request};
+use crate::engine::{Engine, Heard, MOST_WORDS, Progress, Request};
 use crate::macos::{self, Inserted, Paster};
 use crate::mic::Take;
 use crate::packs::{self, Download, Pack};
@@ -30,6 +30,7 @@ pub enum Page {
     #[default]
     History,
     Languages,
+    Words,
     Replacements,
     Settings,
 }
@@ -103,6 +104,7 @@ pub struct Yono {
     pub fetching: Vec<Fetching>,
     /// The language that couldn't be downloaded, and why.
     pub fetch_failed: Option<(&'static str, String)>,
+    pub new_word: TextEdit,
     pub new_from: TextEdit,
     pub new_to: TextEdit,
     pub recorder: ShortcutRecorderState,
@@ -145,6 +147,7 @@ impl Yono {
             language_search: TextEdit::new(""),
             fetching: Vec::new(),
             fetch_failed: None,
+            new_word: TextEdit::new(""),
             new_from: TextEdit::new(""),
             new_to: TextEdit::new(""),
             shortcut_owner: None,
@@ -203,7 +206,7 @@ impl Yono {
         // Without access, all the text waits on the clipboard at the end instead.
         let typing = if self.permissions.paste { self.settings.typing } else { Typing::AtEnd };
         self.dictations.push(Dictation { take, job: None, typing, typed: Typed::default() });
-        let request = Request { languages: self.settings.spoken(), typing };
+        let request = Request { languages: self.settings.spoken(), typing, words: self.settings.words.clone() };
         let (progress, reply, opened) = (services.handle.clone(), services.handle.clone(), services.handle.clone());
         let ear = services.engine.listen(
             request,
@@ -286,7 +289,9 @@ impl Yono {
         if self.settings.line_breaks && finished {
             text = text::line_breaks(&text);
         }
-        text::replace(&text, &self.settings.replacements)
+        // The user's replacements come first, so they win over a spelling of the same length.
+        let rules: Vec<_> = self.settings.replacements.iter().cloned().chain(text::spellings(&self.settings.words)).collect();
+        text::replace(&text, &rules)
     }
 
     fn insert(&mut self, said: Said) {
@@ -574,6 +579,25 @@ impl Yono {
         }
     }
 
+    /// Adds what is in the field: one word or name, or several with commas between them. Those that
+    /// don't fit stay in the field.
+    pub fn add_words(&mut self) {
+        let typed = self.new_word.text.clone();
+        let mut left = Vec::new();
+        self.change(|s| {
+            for word in typed.split([',', '\n']) {
+                let word = word.split_whitespace().collect::<Vec<_>>().join(" ");
+                if word.is_empty() {
+                    continue;
+                }
+                // Added again: maybe with other capitals.
+                s.words.retain(|w| w.to_lowercase() != word.to_lowercase());
+                if s.words.len() < MOST_WORDS { s.words.insert(0, word) } else { left.push(word) }
+            }
+        });
+        self.new_word = TextEdit::new(left.join(", "));
+    }
+
     pub fn add_replacement(&mut self) {
         let (from, to) = (self.new_from.text.trim().to_owned(), self.new_to.text.trim().to_owned());
         if from.is_empty() || to.is_empty() {
@@ -654,4 +678,26 @@ pub fn poll(s: &mut Yono, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs_f64((s.next_age_check - now).max(0.1)));
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_added_once_and_only_as_many_as_fit() {
+        let mut s = Yono::new(Settings::default(), Vec::new());
+        let mut add = |text: &str| {
+            s.new_word = TextEdit::new(text);
+            s.add_words();
+            (s.settings.words.clone(), s.new_word.text.to_string())
+        };
+        assert_eq!(add(" , "), (vec![], String::new()));
+        assert_eq!(add("github, Claude  Code,"), (vec!["Claude Code".into(), "github".into()], String::new()));
+        assert_eq!(add("GitHub").0, ["GitHub", "Claude Code"]);
+        let many: Vec<_> = (0..MOST_WORDS).map(|i| format!("w{i}")).collect();
+        let (words, left) = add(&many.join(","));
+        assert_eq!((words.len(), left), (MOST_WORDS, format!("w{}, w{}", MOST_WORDS - 2, MOST_WORDS - 1)));
+        assert_eq!(add("CLAUDE CODE").0[0], "CLAUDE CODE", "a full list still takes a new spelling");
+    }
 }

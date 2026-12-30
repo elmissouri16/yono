@@ -21,6 +21,8 @@ const LONGEST: usize = SECOND * 600;
 const SHORTEST: usize = SECOND * 3 / 10;
 /// Speech needed before guessing its language.
 const TELLING: usize = SECOND * 2;
+/// tinyasr listens for no more words than this.
+pub const MOST_WORDS: usize = 64;
 static BUNDLED: &[u8] = include_bytes!("../assets/models/en-ru-uk.tzf.gz");
 static VAD: &[u8] = include_bytes!("../assets/models/silero_vad.onnx.gz");
 static PARAGRAPHS: &[u8] = include_bytes!("../assets/models/tinypar.tpar.gz");
@@ -38,6 +40,8 @@ pub struct Request {
     pub languages: Vec<String>,
     /// What to report before the end.
     pub typing: Typing,
+    /// Names and terms to listen for.
+    pub words: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,13 +229,14 @@ fn listen(models: &mut Library, job: &Job) -> Result<Option<Heard>, String> {
     }
     let Some(language) = language else { return Ok(Some(Heard::default())) };
     let model = models.get(&language)?;
-    let text = transcribe(&model, &ear.samples, &language)?;
+    let text = transcribe(&model, &ear.samples, &language, &job.request.words)?;
     Ok(Some(Heard { rest: text.clone(), text, language }))
 }
 
 /// Reports sentences as they are finished, and maybe the words before that, and answers with the rest.
 fn by_sentence(models: &tinyasr::Models, language: String, mut ear: Ear, job: &Job) -> Result<Option<Heard>, String> {
     let mut session = tinyasr::Session::new(models, &language, tinyasr::Options::default())?;
+    session.set_context_phrases(&phrases(&job.request.words), tinyasr::DEFAULT_CONTEXT_SCORE);
     let (mut text, mut done, mut guess) = (String::new(), 0, String::new());
     let report = |text: &str, finished| (job.progress)(Progress { text: text.to_owned(), finished, language: language.clone() });
     loop {
@@ -277,9 +282,14 @@ fn joined(words: &[tinyasr::Word]) -> String {
     text::join(words.iter().map(|w| (w.text.as_str(), w.join)))
 }
 
-/// A finished recording, with full context.
-pub fn transcribe(models: &tinyasr::Models, samples: &[f32], language: &str) -> Result<String, String> {
+fn phrases(words: &[String]) -> Vec<&str> {
+    words.iter().map(String::as_str).collect()
+}
+
+/// A finished recording, with full context. `words`: names and terms to listen for.
+pub fn transcribe(models: &tinyasr::Models, samples: &[f32], language: &str, words: &[String]) -> Result<String, String> {
     let mut run = tinyasr::Transcription::new(models, language, tinyasr::DEFAULT_BEAM)?;
+    run.set_context_phrases(&phrases(words), tinyasr::DEFAULT_CONTEXT_SCORE);
     run.push(samples);
     run.finish();
     Ok(joined(&run.flatten().collect::<Vec<_>>()))
@@ -322,16 +332,16 @@ mod tests {
     }
 
     fn request(languages: &[&str], typing: Typing) -> Request {
-        Request { languages: languages.iter().map(|&l| l.to_owned()).collect(), typing }
+        Request { languages: languages.iter().map(|&l| l.to_owned()).collect(), typing, words: Vec::new() }
     }
 
     #[test]
     fn transcribes_speech_and_hears_nothing_in_silence() {
         let models = library().get("en").unwrap();
         assert_eq!(models.langs(), packs::PACKS[0].languages.iter().map(|(code, _)| *code).collect::<Vec<_>>());
-        assert_eq!(transcribe(&models, &fixture("short"), "en").unwrap(), SHORT);
-        assert_eq!(transcribe(&models, &vec![0.0; 32_000], "en").unwrap(), "");
-        assert_eq!(transcribe(&models, &[], "en").unwrap(), "");
+        assert_eq!(transcribe(&models, &fixture("short"), "en", &[]).unwrap(), SHORT);
+        assert_eq!(transcribe(&models, &vec![0.0; 32_000], "en", &[]).unwrap(), "");
+        assert_eq!(transcribe(&models, &[], "en", &[]).unwrap(), "");
         assert!(library().get("xx").is_err());
         assert!(library().get("fr").is_err(), "not downloaded");
     }
@@ -355,6 +365,19 @@ mod tests {
             assert_eq!(typed.into_text(), heard.text);
             assert_eq!(heard.text.matches("Thursday afternoon").count(), 2, "{}", heard.text);
             assert!(erased < heard.text.len() / 10, "{erased} corrected of {}", heard.text.len());
+        }
+    }
+
+    #[test]
+    fn my_words_are_heard_and_not_made_up() {
+        let words = ["Coolify", "Umbrel", "Привет"].map(str::to_owned).to_vec();
+        for typing in [Typing::AtEnd, Typing::BySentence, Typing::ByWord] {
+            let without = speak(request(&["en"], typing), &fixture("names")).0.text;
+            assert!(!without.contains("Coolify"), "the fixture tests nothing: {without}");
+            let with = Request { words: words.clone(), ..request(&["en"], typing) };
+            let text = speak(with.clone(), &fixture("names")).0.text;
+            assert!(text.contains("Coolify and Umbrel"), "{typing:?}: {text}");
+            assert_eq!(speak(with, &fixture("short")).0.text, SHORT, "{typing:?}");
         }
     }
 

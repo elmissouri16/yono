@@ -5,12 +5,14 @@ Speech is turned into text on your Mac and never leaves it. Yono uses the intern
 
 - **Hold** to dictate, or **tap** to start and tap again to stop.
 - **Escape** cancels. Nothing is pasted.
-- History, word replacements, and settings are in the window. Yono itself lives in the menu bar, not the
+- History, your words, and settings are in the window. Yono itself lives in the menu bar, not the
   Dock: its icon turns yellow while it listens, a click opens the window, and a right-click shows the menu. Closing the
   window leaves Yono running.
 - You pick when text appears, in Settings: when you finish, sentence by sentence, or word by word while you speak.
 - 89 languages and variants. English, Russian and Ukrainian are built in; the others are downloaded once (30 to 40 MB)
   under **Languages**. With more than one, Yono hears which one you speak.
+- Names and terms you add under **My Words** are listened for. What Yono still gets wrong, **Replacements** puts
+  right.
 - "Um" and "uh" are left out, and "new line" or "new paragraph", said on its own, makes one.
 
 Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr).

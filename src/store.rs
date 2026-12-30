@@ -37,6 +37,8 @@ pub struct Settings {
     pub trailing_space: bool,
     /// Days a dictation stays in History. None keeps them; Some(0) saves none.
     pub keep_days: Option<u64>,
+    /// Names and terms to listen for, newest first, written the way the user does.
+    pub words: Vec<String>,
     pub replacements: Vec<Replacement>,
 }
 
@@ -54,6 +56,7 @@ impl Default for Settings {
             sounds: false,
             trailing_space: true,
             keep_days: Some(7),
+            words: Vec::new(),
             replacements: Vec::new(),
         }
     }

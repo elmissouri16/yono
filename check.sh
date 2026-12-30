@@ -22,6 +22,8 @@ run silence "" "[{\"t\":0.3,$tap},{\"t\":1,$tap},{\"t\":1.2,$got,\"wait_s\":3}]"
 run typed $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" '{"typing":"by_sentence"}' &
 run words $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" '{"typing":"by_word"}' &
 run automatic $PWD/tests/fixtures/russian.wav "[{\"t\":0.3,$tap},{\"t\":1,$tap},{\"t\":1.2,$got,\"wait_s\":15}]" '{"language":"auto","languages":["en","ru"]}' &
+click() { print -r -- "{\"t\":$1,\"type\":\"click\",\"key\":\"$2\"}" }
+run names $PWD/tests/fixtures/names.wav "[$(click 0.3 nav-words),$(click 0.6 word),{\"t\":0.8,\"type\":\"type\",\"text\":\"Coolify, Umbrel\"},$(click 1.7 add-word),{\"t\":2,$tap},{\"t\":2.8,$tap},$(click 3 nav-history),{\"t\":3.2,$got,\"wait_s\":10}]" &
 if [[ $1 == --network ]]; then
   run download $PWD/tests/fixtures/french.wav "[{\"t\":0.3,\"type\":\"click\",\"key\":\"nav-languages\"},{\"t\":0.6,\"type\":\"click\",\"key\":\"find-language\"},{\"t\":0.8,\"type\":\"type\",\"text\":\"fren\"},{\"t\":1.2,\"type\":\"click\",\"key\":\"add-fr\"},{\"t\":1.4,\"type\":\"wait\",\"key\":\"language-fr\",\"wait_s\":60},{\"t\":1.6,$tap},{\"t\":2.4,$tap},{\"t\":2.6,\"type\":\"click\",\"key\":\"nav-history\"},{\"t\":2.8,$got,\"wait_s\":20}]" &
 fi
@@ -35,6 +37,7 @@ check "silence adds nothing" 'grep -q "no element with key" $dir/silence.log && 
 check "typing by sentence keeps the whole text" 'grep -qi "design review to thursday afternoon.*before lunch" $dir/typed/history.json'
 check "typing by word keeps the whole text" 'grep -qi "design review to thursday afternoon.*before lunch" $dir/words/history.json'
 check "Russian is told from English" 'grep -q "[а-я]" $dir/automatic/history.json'
+check "My Words are heard" 'grep -q "Coolify and Umbrel" $dir/names/history.json && grep -q "\"Umbrel\"" $dir/names/settings.json'
 [[ $1 == --network ]] && check "a downloaded language works" 'grep -qi "réunion" $dir/download/history.json && grep -q "\"auto\"" $dir/download/settings.json'
 (( failed )) && print "Logs: $dir"
 exit $failed
