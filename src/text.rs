@@ -435,6 +435,13 @@ pub fn drop_repeats(text: &str, language: &str) -> String {
         "a", "an", "and", "because", "but", "for", "he", "i", "if", "its", "my", "of", "or", "our", "she", "the", "their", "they", "to",
         "we", "with", "your", "from",
     ];
+    // Right in "what it is is a problem", and a slip everywhere else.
+    const RARELY_TWICE: [&str; 3] = ["is", "was", "are"];
+    const ASKS: [&str; 10] = ["what", "whatever", "who", "where", "when", "why", "how", "all", "way", "as"];
+    let asked = |out: &[String]| {
+        let clause = out.iter().rev().skip(1).take(7).take_while(|w| !w.ends_with(['.', '!', '?', ';', ':']));
+        clause.into_iter().any(|w| ASKS.contains(&bare(w).as_str()))
+    };
     if language.split(['-', '_']).next() != Some("en") {
         return text.to_owned();
     }
@@ -443,8 +450,9 @@ pub fn drop_repeats(text: &str, language: &str) -> String {
         let said = word.to_lowercase();
         // "We're" after "we" is the same word again.
         let core = said.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+        let slip = NEVER_TWICE.contains(&core) || (RARELY_TWICE.contains(&core) && !asked(&out));
         if let Some(last) = out.last_mut()
-            && NEVER_TWICE.contains(&core)
+            && slip
             && last.trim_end_matches(',').to_lowercase() == core
         {
             *last = if last.starts_with(char::is_uppercase) { capitalised(word) } else { word.to_owned() };
@@ -677,6 +685,8 @@ mod tests {
         for (said, meant) in [
             ("Check the the budget before we we send it.", "Check the budget before we send it."),
             ("The the budget. I, I think we we're done.", "The budget. I think we're done."),
+            ("I think the fix is is good. This is, is better. They are are here, and it was was fine.", "I think the fix is good. This is better. They are here, and it was fine."),
+            ("What it is is a problem. All this was was a test. How is it? It is is late.", "What it is is a problem. All this was was a test. How is it? It is late."),
             ("It was very very good that that had had an end.", "It was very very good that that had had an end."),
             ("Give it to me. Me too, to be fair. It has the. The end.", "Give it to me. Me too, to be fair. It has the. The end."),
         ] {
