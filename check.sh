@@ -12,7 +12,7 @@ run() { # name, WAV, steps, settings
   mkdir -p $dir/$1
   [[ -n $4 ]] && print -r -- "$4" > $dir/$1/settings.json
   print -r -- "$3" > $dir/$1.json
-  YONO_FAKE_MIC=$2 YONO_DATA_DIR=$dir/$1 $bin --script $dir/$1.json --snap $dir/$1.png > $dir/$1.log 2>&1
+  YONO_FAKE_MIC=$2 YONO_DATA_DIR=$dir/$1 $bin --size 760x1600 --script $dir/$1.json --snap $dir/$1.png > $dir/$1.log 2>&1
   print $? > $dir/$1.exit
 }
 run dictate $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":1,$tap},{\"t\":1.2,$got,\"wait_s\":10}]" &
@@ -35,6 +35,14 @@ app='"apps":[{"id":"chat","name":"Chat","style":"open"},{"id":"shell","name":"Sh
 YONO_FAKE_APP=chat run app-chat $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
 YONO_FAKE_APP=shell run app-shell $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
 YONO_FAKE_APP=other run app-other $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
+# The user puts a name right, and takes the offer to add it.
+YONO_FAKE_FIELD="We deploy everything on Coolify and Umbrel at home." run learn $PWD/tests/fixtures/names.wav "[$(click 0.2 nav-words),{\"t\":0.3,$tap},{\"t\":1.1,$tap},{\"t\":1.3,\"type\":\"wait\",\"key\":\"take-Coolify\",\"wait_s\":15},$(click 1.6 take-Coolify)]" '{"screen_names":false}' &
+YONO_FAKE_FIELD="We deploy everything on Coolify and Umbrel at home." run learn-off $PWD/tests/fixtures/names.wav "[$(click 0.2 nav-words),{\"t\":0.3,$tap},{\"t\":1.1,$tap},{\"t\":1.3,\"type\":\"wait\",\"key\":\"take-Coolify\",\"wait_s\":5}]" '{"screen_names":false,"learn":false}' &
+for version in 999.0.0 0.0.1; do
+  mkdir -p $dir/feed-$version
+  print -r -- "{\"version\":\"$version\",\"bytes\":1000000,\"blob\":\"\"}" > $dir/feed-$version/update.json
+  YONO_UPDATES=file://$dir/feed-$version run update-$version "" "[$(click 0.3 nav-settings),$(click 0.6 look-for-update),{\"t\":1,\"type\":\"wait\",\"key\":\"update\",\"wait_s\":4}]" &
+done
 if [[ $1 == --network ]]; then
   run download $PWD/tests/fixtures/french.wav "[{\"t\":0.3,\"type\":\"click\",\"key\":\"nav-languages\"},{\"t\":0.6,\"type\":\"click\",\"key\":\"find-language\"},{\"t\":0.8,\"type\":\"type\",\"text\":\"fren\"},{\"t\":1.2,\"type\":\"click\",\"key\":\"add-fr\"},{\"t\":1.4,\"type\":\"wait\",\"key\":\"language-fr\",\"wait_s\":60},{\"t\":1.6,$tap},{\"t\":2.4,$tap},{\"t\":2.6,\"type\":\"click\",\"key\":\"nav-history\"},{\"t\":2.8,$got,\"wait_s\":20}]" &
 fi
@@ -72,6 +80,10 @@ check "and one that was typed already" 'grep -q "\"text\": \"Let.s meet on Monda
 check "a chat gets no full stop at the end" 'grep -q "Thursday afternoon? I.*before lunch\"" $dir/app-chat/history.json'
 check "and another app small letters only" 'grep -q "\"hey can you move .*thursday afternoon i.*before lunch\"" $dir/app-shell/history.json'
 check "and the others their usual text" 'grep -q "before lunch\.\"" $dir/app-other/history.json'
+check "a corrected name is offered and added" 'grep -A3 "\"words\"" $dir/learn/settings.json | grep -q Coolify'
+check "and not with the switch off" 'grep -q "no element with key" $dir/learn-off.log'
+check "a new version is found" '[[ $(<$dir/update-999.0.0.exit) == 0 ]] && ! grep -q "no element" $dir/update-999.0.0.log'
+check "and an old one is not" 'grep -q "no element with key" $dir/update-0.0.1.log'
 [[ $1 == --network ]] && check "a downloaded language works" 'grep -qi "réunion" $dir/download/history.json && grep -q "\"auto\"" $dir/download/settings.json'
 if [[ $1 == --large ]]; then
   check "the large model is downloaded and writes" 'grep -q "\"accurate\": true" $dir/large/settings.json && grep -q "Coolify and Umbroll" $dir/large/history.json'

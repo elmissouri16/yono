@@ -13,4 +13,7 @@ fi
 [[ "$*" == *--sign-identity* ]] || { ./signing.sh; set -- --sign-identity "Yono Local Signing" "$@" }
 # The bundler doesn't look at this variable, and would pack whatever is in target/release.
 [[ -z $CARGO_TARGET_DIR ]] || set -- --target-dir $CARGO_TARGET_DIR "$@"
+# Rust and C++ write the folders of this Mac into the app. Only the part after the home folder is of use.
+export RUSTFLAGS="--remap-path-prefix $HOME=~ $RUSTFLAGS"
+export CFLAGS="-ffile-prefix-map=$HOME=~ $CFLAGS" CXXFLAGS="-ffile-prefix-map=$HOME=~ $CXXFLAGS"
 $rune bundle --no-default-features --out-dir target/bundle --entitlements assets/Yono.entitlements "$@"

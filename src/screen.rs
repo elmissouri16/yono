@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> *mut AnyObject;
     fn AXUIElementSetMessagingTimeout(element: *const AnyObject, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(element: *const AnyObject, name: *const c_void, value: *mut *mut AnyObject) -> i32;
+    fn AXUIElementSetAttributeValue(element: *const AnyObject, name: *const c_void, value: *const AnyObject) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(
         element: *const AnyObject,
         name: *const c_void,
@@ -124,6 +125,73 @@ pub fn read(pid: i32) -> Seen {
     seen
 }
 
+/// The app in front, and what its text field says near the cursor. None for passwords, and in Yono itself.
+pub fn front_field() -> Option<(i32, String)> {
+    if rune::is_headless() {
+        // `YONO_FAKE_FIELD`: what it says, for check.sh.
+        return Some((0, std::env::var("YONO_FAKE_FIELD").ok()?));
+    }
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let id = app.bundleIdentifier().map(|id| id.to_string()).unwrap_or_default();
+        let pid = app.processIdentifier();
+        if pid == std::process::id() as i32 || PRIVATE.iter().any(|p| id.starts_with(p)) {
+            return None;
+        }
+        let (before, after) = around(pid)?;
+        Some((pid, before + &after))
+    })
+}
+
+/// Selects `text` if it is right before the cursor, and says whether it did. Otherwise the cursor stays where it is.
+/// None: it can't be told, so better leave everything alone.
+pub fn select_before(text: &str) -> Option<bool> {
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let app = application(app.processIdentifier())?;
+        let Some(field) = get(&app, "AXFocusedUIElement") else { return Some(false) };
+        let Some(cursor) = selection(&field).filter(|r| r.length == 0) else { return Some(false) };
+        let length = text.encode_utf16().count() as isize;
+        let plain = |s: String| s.replace('\u{A0}', " ");
+        if cursor.start < length || text_in(&field, Range { start: cursor.start - length, length }).map(plain).as_deref() != Some(text) {
+            return Some(false);
+        }
+        let wanted = Range { start: cursor.start - length, length };
+        if !select(&field, wanted) {
+            return Some(false);
+        }
+        // Some apps take a moment, and some say yes and do nothing.
+        let becomes = |range: Range| {
+            (0..10).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                selection(&field).is_some_and(|r| (r.start, r.length) == (range.start, range.length))
+            })
+        };
+        if becomes(wanted) {
+            return Some(true);
+        }
+        select(&field, cursor);
+        becomes(cursor).then_some(false)
+    })
+}
+
+fn selection(field: &AnyObject) -> Option<Range> {
+    let selected = get(field, "AXSelectedTextRange")?;
+    let mut range = Range::default();
+    // SAFETY: an accessibility value, checked, and room for the range it holds.
+    unsafe { CFGetTypeID(&*selected) == AXValueGetTypeID() && AXValueGetValue(&*selected, RANGE, (&raw mut range).cast()) }.then_some(range)
+}
+
+fn select(field: &AnyObject, range: Range) -> bool {
+    let name = NSString::from_str("AXSelectedTextRange");
+    // SAFETY: `range` is what this kind of value holds; `field` is a live accessibility element, and an NSString is a
+    // CFString.
+    unsafe {
+        let Some(range) = Retained::from_raw(AXValueCreate(RANGE, (&raw const range).cast())) else { return false };
+        AXUIElementSetAttributeValue(field, (&raw const *name).cast(), &*range) == 0
+    }
+}
+
 /// The text before and after the cursor, or around what is selected. None where the app doesn't tell, and for passwords.
 pub fn around_cursor() -> Option<(String, String)> {
     autoreleasepool(|_| around(NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier()))
@@ -136,12 +204,7 @@ pub fn around(pid: i32) -> Option<(String, String)> {
     if get(&field, "AXSubrole").and_then(string).as_deref() == Some("AXSecureTextField") {
         return None;
     }
-    let selected = get(&field, "AXSelectedTextRange")?;
-    let mut range = Range::default();
-    // SAFETY: an accessibility value, checked, and room for the range it holds.
-    if !unsafe { CFGetTypeID(&*selected) == AXValueGetTypeID() && AXValueGetValue(&*selected, RANGE, (&raw mut range).cast()) } {
-        return None;
-    }
+    let range = selection(&field)?;
     let (start, end) = (range.start.max(0), range.start.max(0) + range.length.max(0));
     let length = get(&field, "AXNumberOfCharacters").and_then(|n| n.downcast::<NSNumber>().ok()).map(|n| n.as_isize());
     let near = |from: isize, to: isize| if from < to { text_in(&field, Range { start: from, length: to - from }) } else { Some(String::new()) };

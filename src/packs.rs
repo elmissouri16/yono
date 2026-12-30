@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::large;
 use crate::macos::Sha1;
+use crate::update;
 
 /// The large model, as its authors' weights were converted for transcribe.cpp.
 const LARGE: &str = "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b175ace04f5a89d379c79e2518c0d065b25";
@@ -331,16 +332,30 @@ impl Download {
     }
 }
 
-/// Fetches `pack` with the system's `curl`. `progress` gets 0 to 1. `done` runs once, with an error
-/// when the download was stopped.
-pub fn download(folder: &Folder, pack: &'static Pack, progress: impl Fn(f32) + Send + 'static, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Download {
+/// A file to download.
+pub struct Source {
+    pub url: String,
+    pub bytes: u64,
+    /// Its id in git, which is a checksum of it.
+    pub blob: String,
+}
+
+impl From<&Pack> for Source {
+    fn from(pack: &Pack) -> Self {
+        Self { url: url(pack), bytes: pack.bytes, blob: pack.blob.into() }
+    }
+}
+
+/// Fetches `source` with the system's `curl` and saves it as `target`. `progress` gets 0 to 1. `done` runs once, with an
+/// error when the download was stopped.
+pub fn download(target: PathBuf, source: Source, progress: impl Fn(f32) + Send + 'static, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Download {
     let curl: Arc<Mutex<Curl>> = Arc::default();
-    let (slot, target) = (curl.clone(), folder.path(pack));
+    let slot = curl.clone();
     std::thread::spawn(move || {
         // Its own name: a stopped download may still be tidying up when the next one starts.
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let part = target.with_extension(format!("part{}", COUNT.fetch_add(1, Ordering::Relaxed)));
-        let result = fetch(pack, &part, &slot, progress).and_then(|()| std::fs::rename(&part, &target).map_err(|e| format!("Couldn't save it: {e}.")));
+        let result = fetch(&source, &part, &slot, progress).and_then(|()| std::fs::rename(&part, &target).map_err(|e| format!("Couldn't save it: {e}.")));
         if result.is_err() {
             std::fs::remove_file(&part).ok();
         }
@@ -349,7 +364,7 @@ pub fn download(folder: &Folder, pack: &'static Pack, progress: impl Fn(f32) + S
     Download { curl }
 }
 
-fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -> Result<(), String> {
+fn fetch(source: &Source, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -> Result<(), String> {
     let unsaved = |e: std::io::Error| format!("Couldn't save it: {e}.");
     if let Some(dir) = part.parent() {
         std::fs::create_dir_all(dir).map_err(unsaved)?;
@@ -357,10 +372,10 @@ fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -
     let mut out = std::fs::File::create(part).map_err(unsaved)?;
     // Through a pipe, so that curl ends with Yono.
     let mut child = Command::new("/usr/bin/curl")
-        .args(["--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15"])
+        .args(["--fail", "--silent", "--location", "--proto", update::protocols(), "--proto-redir", update::protocols(), "--connect-timeout", "15"])
         // No byte for a minute: the connection is gone.
         .args(["--speed-limit", "1", "--speed-time", "60"])
-        .arg(url(pack))
+        .arg(&source.url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -374,7 +389,7 @@ fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -
         }
         curl.child = Some(child);
     }
-    let (mut sum, mut got, mut told) = (git_blob(pack.bytes), 0, Instant::now());
+    let (mut sum, mut got, mut told) = (git_blob(source.bytes), 0, Instant::now());
     let mut buffer = vec![0; 1 << 16];
     let saved = loop {
         match download.read(&mut buffer) {
@@ -389,7 +404,7 @@ fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -
         }
         if told.elapsed() > Duration::from_millis(120) {
             told = Instant::now();
-            progress((got as f32 / pack.bytes as f32).min(1.0));
+            progress((got as f32 / source.bytes as f32).min(1.0));
         }
     };
     // Closed before waiting for curl, which otherwise waits for us when the disk is full.
@@ -399,7 +414,7 @@ fn fetch(pack: &Pack, part: &Path, slot: &Mutex<Curl>, progress: impl Fn(f32)) -
     if !matches!(status, Some(Ok(status)) if status.success()) {
         return Err("The download failed. Check your connection and try again.".into());
     }
-    if sum.hex() == pack.blob { Ok(()) } else { Err("The download was damaged. Try again.".into()) }
+    if sum.hex() == source.blob { Ok(()) } else { Err("The download was damaged. Try again.".into()) }
 }
 
 /// Git's checksum of a file of `bytes`, before its content.

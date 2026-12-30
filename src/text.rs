@@ -71,6 +71,14 @@ pub fn append(out: &mut String, more: &str) {
     if more.is_empty() {
         return;
     }
+    if more.starts_with(BULLET) && !out.is_empty() && !out.ends_with(['\n', SCRATCH, CLEAR]) {
+        out.truncate(out.trim_end().len());
+        out.push('\n');
+    } else if more.starts_with(['?', '!']) {
+        // Said after the sentence was written.
+        out.truncate(out.trim_end().trim_end_matches(MARKS).len());
+        return out.push_str(more);
+    }
     if out.chars().next_back().is_some_and(|c| !c.is_whitespace() && !unspaced(c)) && !more.starts_with(char::is_whitespace) {
         out.push(' ');
     }
@@ -97,15 +105,24 @@ pub struct Edit {
 const SCRATCH: char = '\u{8}';
 /// Stands for a spoken "new paragraph".
 const PARAGRAPH: char = '\u{2029}';
+/// Stands for a spoken "scratch everything".
+const CLEAR: char = '\u{18}';
+const BULLET: char = '•';
+/// "Undo that" and "delete that": a `SCRATCH` that is more often meant literally.
+const UNDO: char = '\u{1A}';
 
-/// Takes out the sentence before each `SCRATCH`, and counts those that had none.
+/// Takes out the sentence before each `SCRATCH`, and counts those that had none. And everything before a `CLEAR`.
 fn scratch(text: &str) -> (String, usize) {
-    let mut parts = text.split(SCRATCH);
-    let (mut out, mut unmet) = (parts.next().unwrap_or_default().to_owned(), 0);
-    for after in parts {
-        unmet += usize::from(out.trim().is_empty());
-        out.truncate(last_sentence(&out));
-        append(&mut out, after.trim_start_matches(' '));
+    let (mut out, mut unmet) = (String::new(), 0);
+    for (i, part) in text.split_inclusive([SCRATCH, CLEAR]).enumerate() {
+        let said = part.trim_end_matches([SCRATCH, CLEAR]);
+        append(&mut out, if i > 0 { said.trim_start_matches(' ') } else { said });
+        if part.ends_with(SCRATCH) {
+            unmet += usize::from(out.trim().is_empty());
+            out.truncate(last_sentence(&out));
+        } else if part.ends_with(CLEAR) {
+            out.clear();
+        }
     }
     (out, unmet)
 }
@@ -293,7 +310,7 @@ impl Typed {
     pub fn sentence(&mut self, sentence: &str) -> Edit {
         let mut next = self.all[..self.done].to_owned();
         append(&mut next, sentence);
-        if next.contains(SCRATCH) {
+        if next.contains([SCRATCH, CLEAR]) {
             return self.settle(&next);
         }
         let next = self.spared(next);
@@ -317,7 +334,7 @@ impl Typed {
 
     /// `next` is final.
     fn settle(&mut self, next: &str) -> Edit {
-        let commanded = next.contains(SCRATCH);
+        let commanded = next.contains([SCRATCH, CLEAR]);
         self.scratched |= commanded;
         let (next, scratch) = scratch(next);
         let next = if commanded { next } else { self.spared(next) };
@@ -523,10 +540,33 @@ pub fn drop_repeats(text: &str, language: &str) -> String {
 
 const MARKS: [char; 6] = ['.', ',', '!', '?', ';', ':'];
 
+/// What the user can say, for Settings.
+pub const COMMANDS: [(&str, &str); 8] = [
+    ("New line", "Starts a new line"),
+    ("New paragraph", "Leaves an empty line"),
+    ("Bullet point", "Starts an item of a list"),
+    ("All caps", "Writes the next WORD like this"),
+    ("Question mark", "When Yono didn't write it by itself"),
+    ("Exclamation mark", "When Yono didn't write it by itself"),
+    ("Scratch that", "Deletes the last sentence. \u{201c}Undo that\u{201d} does too"),
+    ("Scratch everything", "Deletes the whole dictation"),
+];
+
 /// The command that `text` starts with, and what comes after it. "Scratch, that" is one too: it is written so when it is
 /// said over and over.
 fn command(text: &str) -> Option<(char, &str)> {
-    const SPOKEN: [(&str, &str, char); 3] = [("new", "paragraph", PARAGRAPH), ("new", "line", '\n'), ("scratch", "that", SCRATCH)];
+    const SPOKEN: [(&str, &str, char); 10] = [
+        ("new", "paragraph", PARAGRAPH),
+        ("new", "line", '\n'),
+        ("bullet", "point", BULLET),
+        ("question", "mark", '?'),
+        ("exclamation", "mark", '!'),
+        ("exclamation", "point", '!'),
+        ("scratch", "that", SCRATCH),
+        ("undo", "that", UNDO),
+        ("delete", "that", UNDO),
+        ("scratch", "everything", CLEAR),
+    ];
     let word = |text: &str, word: &str| text.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
     SPOKEN.iter().find_map(|&(one, two, mark)| {
         let rest = text.get(one.len()..).filter(|_| word(text, one))?;
@@ -536,54 +576,111 @@ fn command(text: &str) -> Option<(char, &str)> {
     })
 }
 
-pub fn is_command(text: &str) -> bool {
-    command(text).is_some_and(|(_, after)| after.trim_end_matches(MARKS).is_empty())
+/// Whether `text` is a command and nothing else, and then what it needs around it.
+pub fn is_command(text: &str) -> Option<Command> {
+    command(text).filter(|(_, after)| after.trim_end_matches(MARKS).is_empty()).map(|(mark, _)| Command(mark))
 }
 
-/// Whether "scratch that" right after `word` may be meant literally: "I want to scratch that".
-pub fn literal_after(word: &str) -> bool {
-    const BEFORE: [&str; 38] = [
-        "to", "can", "could", "will", "would", "should", "shall", "must", "may", "might", "please", "just", "not", "never", "always", "i",
-        "you", "we", "they", "who", "and", "or", "then", "let's", "lets", "don't", "didn't", "doesn't", "won't", "can't", "cannot",
-        "couldn't", "wouldn't", "shouldn't", "i'll", "you'll", "we'll", "they'll",
-    ];
-    BEFORE.contains(&word.to_lowercase().replace('\u{2019}', "'").as_str())
-}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Command(char);
 
-/// Whether a command ends before `after`, so that it isn't "new line of shoes" or "scratch that itch".
-fn ends_there(mark: char, after: &str) -> bool {
-    // Words that start a sentence, and never are what is scratched.
-    const START: [&str; 14] = ["let's", "lets", "i", "i'm", "i'll", "we", "we'll", "we're", "you", "he", "she", "they", "it's", "actually"];
-    if after.is_empty() || after.starts_with(MARKS) {
-        return true;
+impl Command {
+    /// "Bullet point milk" needs no pause after it.
+    pub fn goes_on(self) -> bool {
+        self.0 == BULLET
     }
-    let next = after.trim_start_matches(' ');
-    let word = next.split([' ', ',', '.']).next().unwrap_or_default().to_lowercase().replace('\u{2019}', "'");
-    let again = command(next).is_some_and(|(m, after)| (mark, m) == (SCRATCH, SCRATCH) || ends_there(m, after));
-    again || (mark == SCRATCH && START.contains(&word.as_str()))
+
+    /// Whether it can't be meant literally right after `word`, though nothing sets it apart: "I want to scratch that" and
+    /// "add a question mark" are no commands.
+    pub fn follows(self, word: &str) -> bool {
+        const DOING: [&str; 38] = [
+            "to", "can", "could", "will", "would", "should", "shall", "must", "may", "might", "please", "just", "not", "never", "always",
+            "i", "you", "we", "they", "who", "and", "or", "then", "let's", "lets", "don't", "didn't", "doesn't", "won't", "can't", "cannot",
+            "couldn't", "wouldn't", "shouldn't", "i'll", "you'll", "we'll", "they'll",
+        ];
+        const NAMING: [&str; 18] =
+            ["a", "an", "the", "this", "that", "with", "without", "no", "one", "another", "your", "my", "of", "big", "and", "or", "called", "extra"];
+        let word = word.to_lowercase().replace('\u{2019}', "'");
+        match self.0 {
+            SCRATCH => !DOING.contains(&word.as_str()),
+            '?' | '!' => !NAMING.contains(&word.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Whether it ends before `after`, so that it isn't "new line of shoes" or "scratch that itch".
+    fn ends(self, after: &str) -> bool {
+        // Words that start a sentence, and never are what is scratched.
+        const START: [&str; 14] = ["let's", "lets", "i", "i'm", "i'll", "we", "we'll", "we're", "you", "he", "she", "they", "it's", "actually"];
+        if after.is_empty() || after.starts_with(MARKS) || self.goes_on() {
+            return true;
+        }
+        let next = after.trim_start_matches(' ');
+        let word = next.split([' ', ',', '.']).next().unwrap_or_default().to_lowercase().replace('\u{2019}', "'");
+        let again = command(next).is_some_and(|(mark, after)| (self.0, mark) == (SCRATCH, SCRATCH) || Self(mark).ends(after));
+        again || (matches!(self.0, SCRATCH | '?' | '!') && START.contains(&word.as_str()))
+    }
 }
 
-/// Turns a spoken "new line" or "new paragraph" into one, and "scratch that" into `SCRATCH`. Only when it stands by
-/// itself: "we launched a new line of shoes" stays as it is. The model often leaves out the punctuation around "scratch
-/// that", so there it is enough that it can't be about anything else.
+/// "All caps urgent" becomes "URGENT", and "written in all caps" stays.
+fn all_caps(text: &str) -> String {
+    const BEFORE: [&str; 16] =
+        ["in", "with", "using", "use", "no", "the", "of", "as", "for", "like", "write", "wrote", "written", "type", "typed", "not"];
+    const AFTER: [&str; 24] = [
+        "is", "are", "was", "makes", "looks", "and", "or", "but", "so", "please", "letters", "text", "title", "titles", "because", "if", "when",
+        "for", "to", "in", "on", "at", "the", "a",
+    ];
+    let words: Vec<_> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let said = bare(words[i]) == "all" && words.get(i + 1).is_some_and(|w| bare(w) == "caps");
+        let before = i.checked_sub(1).map(|i| bare(words[i])).unwrap_or_default();
+        match words.get(i + 2).filter(|w| said && !BEFORE.contains(&before.as_str()) && !AFTER.contains(&bare(w).as_str())) {
+            Some(next) => {
+                out.push(next.to_uppercase());
+                i += 3;
+            }
+            None => {
+                out.push(words[i].to_owned());
+                i += 1;
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// Turns what is spoken for the layout into that: `COMMANDS`. "Scratch that" becomes `SCRATCH`, which needs what comes
+/// before it. Mostly only when it stands by itself: "we launched a new line of shoes" stays as it is. The model often
+/// leaves out the punctuation around "scratch that", so there it is enough that it can't be about anything else.
 pub fn commands(text: &str) -> String {
+    let text = &all_caps(text);
     let mut out = String::with_capacity(text.len());
     let mut capital = false;
     // Right after a "scratch that" with nothing in between.
     let mut run = false;
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(c) = rest.chars().next() {
         let hit = command(rest).filter(|&(mark, after)| {
             let before = out.trim_end_matches(' ');
-            let alone = before.is_empty() || before.ends_with(MARKS) || before.ends_with(['\n', SCRATCH]);
+            let alone = before.is_empty() || before.ends_with(MARKS) || before.ends_with(['\n', SCRATCH, CLEAR]);
             let (apart, last) = (out.ends_with(' '), before.rsplit(' ').next().unwrap_or_default());
-            let again = command(after.trim_start_matches(' ')).is_some_and(|(m, _)| m == SCRATCH);
-            let begins = alone || (mark == SCRATCH && apart && (again || !literal_after(last)));
-            begins && (ends_there(mark, after) || (run && mark == SCRATCH))
+            let again = mark == SCRATCH && command(after.trim_start_matches(' ')).is_some_and(|(m, _)| m == SCRATCH);
+            let begins = alone || (apart && (again || Command(mark).follows(last)));
+            begins && (Command(mark).ends(after) || (run && mark == SCRATCH))
         });
         if let Some((mark, after)) = hit {
             out.truncate(out.trim_end_matches([' ', ',']).len());
-            if mark == PARAGRAPH { out.push_str("\n\n") } else { out.push(mark) }
+            match mark {
+                PARAGRAPH => out.push_str("\n\n"),
+                BULLET => append(&mut out, "• "),
+                '?' | '!' => {
+                    append(&mut out, mark.encode_utf8(&mut [0; 4]));
+                    out.push(' ');
+                }
+                UNDO => out.push(SCRATCH),
+                _ => out.push(mark),
+            }
             rest = after.trim_start_matches(|c| c == ' ' || MARKS.contains(&c));
             run = mark == SCRATCH && after.starts_with(' ');
             capital = true;
@@ -592,6 +689,9 @@ pub fn commands(text: &str) -> String {
             rest = &rest[c.len_utf8()..];
             run = false;
         }
+    }
+    if out.ends_with(['?', ' ']) && !out.ends_with("• ") {
+        out.truncate(out.trim_end().len());
     }
     out
 }
@@ -736,6 +836,42 @@ mod tests {
         ] {
             assert_eq!(commands(said), meant);
         }
+    }
+
+    #[test]
+    fn lists_marks_and_capitals_can_be_spoken() {
+        for (said, meant) in [
+            ("Buy these. Bullet point milk. Bullet point, eggs. Bullet point. Bread.", "Buy these.\n• Milk.\n• Eggs.\n• Bread."),
+            ("Bullet point milk.", "• Milk."),
+            ("The bullet point is wrong. Two bullet points.", "The bullet point is wrong. Two bullet points."),
+            ("Are you coming question mark. I am.", "Are you coming? I am."),
+            ("Are you coming. Question mark.", "Are you coming?"),
+            ("Great exclamation mark", "Great!"),
+            ("Well done, exclamation point let's go.", "Well done! Let's go."),
+            ("Add a question mark. The question mark is gone.", "Add a question mark. The question mark is gone."),
+            ("This one is all caps urgent, all caps. Now.", "This one is URGENT, NOW."),
+            ("It was in all caps. All caps is loud. They said all caps.", "It was in all caps. All caps is loud. They said all caps."),
+        ] {
+            assert_eq!(commands(said), meant, "{said}");
+        }
+        for (said, meant) in [
+            ("One. Two. Undo that. Three.", "One. Three."),
+            ("One. Two, delete that, three.", "One. Three."),
+            ("One. Two. Scratch everything. Three.", "Three."),
+            ("One. Can you undo that. Please delete that. Undo that change.", "One. Can you undo that. Please delete that. Undo that change."),
+            ("List. Bullet point one. Bullet point two. Scratch that. Bullet point three.", "List.\n• One.\n• Three."),
+        ] {
+            assert_eq!(scratch(&commands(said)).0, meant, "{said}");
+        }
+        assert!(COMMANDS.iter().flat_map(|(said, _)| said.split(", ")).all(|c| c == "All caps" || is_command(c).is_some()));
+        // One sentence at a time, as they are typed.
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        for said in ["Buy these.", "Bullet point milk.", "Bullet point.", "Eggs.", "Are you coming.", "Question mark.", "Bullet point bread."] {
+            apply(&mut screen, &typed.sentence(&commands(said)));
+        }
+        assert_eq!(screen, "Buy these.\n• Milk.\n• Eggs. Are you coming?\n• Bread.");
+        apply(&mut screen, &typed.finish(&commands("Scratch everything.")));
+        assert_eq!(screen, "");
     }
 
     #[test]

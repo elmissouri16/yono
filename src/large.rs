@@ -231,7 +231,7 @@ impl<'l> Live<'l> {
             let open = self.open.clone();
             self.events.push(Event::Partial { open, tail: Vec::new() });
         }
-        let end = if self.open.len().checked_sub(1).is_some_and(|i| self.is_command(i)) { COMMAND } else { END };
+        let end = if self.open.len().checked_sub(1).and_then(|i| self.command(i)).is_some() { COMMAND } else { END };
         if self.quiet >= end && !self.unread && self.open.last().is_some_and(ends_sentence) {
             self.finish_all();
         }
@@ -330,25 +330,25 @@ impl<'l> Live<'l> {
         Ok(())
     }
 
-    /// Whether a command such as "scratch that" ends with this word.
-    fn is_command(&self, word: usize) -> bool {
-        word > 0 && text::is_command(&format!("{} {}", self.open[word - 1].text, self.open[word].text))
+    /// The command, such as "scratch that", that ends with this word.
+    fn command(&self, word: usize) -> Option<text::Command> {
+        text::is_command(&format!("{} {}", self.open[word.checked_sub(1)?].text, self.open[word].text))
     }
 
     /// The model often writes no punctuation around "scratch that", even when the user pauses there.
     fn set_commands_apart(&mut self) {
         let bare = |w: &Word| w.text.ends_with(char::is_alphanumeric);
-        for i in (1..self.open.len()).filter(|&i| self.is_command(i)).collect::<Vec<_>>() {
+        for (i, command) in (1..self.open.len()).filter_map(|i| Some((i, self.command(i)?))).collect::<Vec<_>>() {
             let pause = |word| self.pause_after(word).is_some_and(|(_, long)| long >= APART);
             let before = i.checked_sub(2);
             let begins = before.is_none_or(|b| !bare(&self.open[b]) || pause(b));
             let ends = if i + 1 < self.open.len() { pause(i) } else { self.quiet >= PAUSE };
             // "I want to scratch that ... from the list."
-            let meant = begins || before.is_some_and(|b| !text::literal_after(&self.open[b].text));
+            let meant = begins || before.is_some_and(|b| command.follows(&self.open[b].text));
             if ends && meant && bare(&self.open[i]) {
                 self.open[i].text.push('.');
             }
-            if let Some(b) = before.filter(|&b| ends && begins && bare(&self.open[b])) {
+            if let Some(b) = before.filter(|&b| (ends || command.goes_on()) && begins && bare(&self.open[b])) {
                 self.open[b].text.push(',');
             }
         }

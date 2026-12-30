@@ -18,7 +18,8 @@ use crate::large;
 use crate::packs::{self, Pack};
 use crate::pill::VOICE;
 use crate::store::{AUTOMATIC, Entry, Settings, Store, Typing};
-use crate::text::Style;
+use crate::text::{COMMANDS, Style};
+use crate::update::{MINE, Update};
 
 const DEFAULT_MICROPHONE: &str = "default";
 const KEEP: [(&str, &str, Option<u64>); 4] =
@@ -169,6 +170,13 @@ fn sidebar(s: &Yono, k: &Kit) -> El {
         .child(item(Page::Apps, "nav-apps", "Apps", &APPS))
         .child(item(Page::Settings, "nav-settings", "Settings", &SLIDERS))
         .child(el().grow(1.0))
+        .children(s.update.found().map(|version| {
+            let update = Button::new(format!("Update to {version}")).variant(ButtonVariant::Contrast).on_press(|s: &mut Yono| {
+                s.page = Page::Settings;
+                s.get_update();
+            });
+            el().px(8.0).pb(16.0).child(update.build(k).key("update"))
+        }))
         .child(
             col()
                 .key("how")
@@ -466,15 +474,20 @@ fn size(pack: &Pack) -> String {
 /// A download, and a way to stop it.
 fn downloading(k: &Kit, f: &Fetching, what: &str) -> El {
     let code = f.code;
+    let stop = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut Yono| s.stop_fetching(code)).build(k).key(format!("stop-{code}"));
+    progress(k, what, f.part, megabytes(f.pack), stop)
+}
+
+fn progress(k: &Kit, what: &str, part: f32, of: f32, stop: El) -> El {
     row()
         .w_full()
         .min_h(48.0)
         .py(8.0)
         .gap(12.0)
         .center_y()
-        .child(el().grow(1.0).child(Progress::new(Some(f.part)).label(what).build(k)))
-        .child(text(format!("{:.0} of {}", f.part * megabytes(f.pack), size(f.pack))).font(k.ty.small).color(k.c.text_muted))
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut Yono| s.stop_fetching(code)).build(k).key(format!("stop-{code}")))
+        .child(el().grow(1.0).child(Progress::new(Some(part)).label(what).build(k)))
+        .child(text(format!("{:.0} of {of:.0} MB", part * of)).font(k.ty.small).color(k.c.text_muted))
+        .child(stop)
 }
 
 // My Words
@@ -532,6 +545,33 @@ fn words(s: &Yono, k: &Kit) -> El {
             .build(k)
             .key("screen-names"),
     );
+    let on = s.settings.learn;
+    let learn = line(
+        k,
+        "Learn from corrections",
+        Some("When you put a name right after dictating it, Yono offers to add it here. Nothing else you write is kept."),
+        Switch::new(on)
+            .label("Learn from corrections")
+            .hide_label()
+            .flat()
+            .on_toggle(move |s: &mut Yono| s.change(|s| s.learn = !on))
+            .build(k)
+            .key("learn"),
+    );
+    let offers = s.offers.iter().map(|o| {
+        let (added, dropped) = (o.word.clone(), o.word.clone());
+        line(
+            k,
+            &o.word,
+            Some(&format!("Yono wrote \u{201c}{}\u{201d}.", o.heard)),
+            row()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(Button::new("No").variant(ButtonVariant::Ghost).on_press(move |s: &mut Yono| s.answer_offer(&dropped, false)).build(k).label(format!("Don't add {}", o.word)).key(format!("drop-{}", o.word)))
+                .child(Button::new("Add").variant(ButtonVariant::Contrast).disabled(full).on_press(move |s: &mut Yono| s.answer_offer(&added, true)).build(k).label(format!("Add {}", o.word)).key(format!("take-{}", o.word))),
+        )
+    });
+    let offers = (!s.offers.is_empty()).then(|| col().w_full().gap(8.0).child(heading(k, "From your corrections")).child(card(k, offers).key("offers")));
     let hint = if full {
         format!("That's {MOST_WORDS}, the most Yono can listen for. Delete one to add another.")
     } else {
@@ -544,8 +584,9 @@ fn words(s: &Yono, k: &Kit) -> El {
             .pb(24.0)
             .gap(16.0)
             .child(text(hint).font(k.ty.body).color(k.c.text_muted).wrap())
+            .children(offers)
             .child(card(k, std::iter::once(add).chain(rows)).key("my-words"))
-            .child(card(k, [screen])),
+            .child(card(k, [screen, learn])),
     )
 }
 
@@ -757,7 +798,7 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         line("Leave out \u{201c}um\u{201d} and \u{201c}uh\u{201d}", Some("And words said twice by accident, like \u{201c}the the\u{201d}."), switch("fillers", "Leave out um and uh", |s| &mut s.drop_fillers)),
         line(
             "Spoken commands",
-            Some("\u{201c}New line\u{201d}, \u{201c}new paragraph\u{201d}, and \u{201c}scratch that\u{201d} to delete the last sentence. Pause before and after."),
+            Some("Say one on its own, with a short pause before and after."),
             switch("line-breaks", "Spoken commands", |s| &mut s.line_breaks),
         ),
         line(
@@ -767,9 +808,24 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         ),
         line("End with a space", Some("Ready for the next sentence."), switch("trailing-space", "End with a space", |s| &mut s.trailing_space)),
     ];
+    let commands = s.settings.line_breaks.then(|| {
+        let command = |&(say, does): &(&str, &str)| {
+            row()
+                .w_full()
+                .min_h(36.0)
+                .py(6.0)
+                .gap(16.0)
+                .center_y()
+                .child(text(format!("\u{201c}{say}\u{201d}")).font(k.ty.body).color(k.c.text_base).w(144.0).shrink_by(0.0))
+                .child(text(does).font(k.ty.body).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0))
+        };
+        col().w_full().gap(8.0).child(heading(k, "What you can say")).child(card(k, COMMANDS.iter().map(command)).key("commands"))
+    });
     let general = [
         line("Keep in History", None, keep),
         line("Open at login", Some(login_hint), login),
+        updates(s, k),
+        line("Look for updates", Some("Once a day, Yono asks GitHub which one is the newest."), switch("updates", "Look for updates", |s| &mut s.updates)),
     ];
     let group = |title: &str, lines: Vec<El>| col().w_full().gap(8.0).child(heading(k, title)).child(card(k, lines));
     let list = col()
@@ -779,9 +835,31 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(24.0)
         .child(group("Dictation", dictation.into()))
         .child(group("Writing", writing.into()))
+        .children(commands)
         .child(group("Yono", general.into()));
-    let footer = text(concat!("Yono ", env!("CARGO_PKG_VERSION"), ". Speech is turned into text on this Mac and never leaves it."));
+    let footer = text("Speech is turned into text on this Mac and never leaves it.");
     page("settings", k, list.child(footer.font(k.ty.small).color(k.c.text_muted).wrap()))
+}
+
+/// This version, and the way to the next one.
+fn updates(s: &Yono, k: &Kit) -> El {
+    let look = || Button::new("Look Now").variant(ButtonVariant::Ghost).on_press(|s: &mut Yono| s.look_for_update(true)).build(k).key("look-for-update");
+    let (hint, control) = match &s.update {
+        Update::Unknown => (None, look()),
+        Update::Looking => (Some("Looking for a new version\u{2026}".to_owned()), el()),
+        Update::Newest => (Some("This is the newest version.".into()), look()),
+        Update::Found(release) => (
+            Some(format!("Version {} is there. {:.0} MB.", release.version, release.megabytes())),
+            Button::new("Update").variant(ButtonVariant::Contrast).on_press(|s: &mut Yono| s.get_update()).build(k).key("get-update"),
+        ),
+        Update::Fetching { release, part, .. } => {
+            let stop = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut Yono| s.stop_update()).build(k).key("stop-update");
+            return progress(k, &format!("Downloading {}", release.version), *part, release.megabytes(), stop).min_h(56.0);
+        }
+        Update::Installing | Update::Installed(_) => (Some("Yono will open again in a moment.".into()), el()),
+        Update::Failed(why) => (Some(why.clone()), look()),
+    };
+    line(k, &format!("Yono {MINE}"), hint.as_deref(), control)
 }
 
 /// A setting: what it is on the left, and its control on the right.

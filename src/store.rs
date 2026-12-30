@@ -14,7 +14,7 @@ use crate::text::{Replacement, Style};
 /// `Settings::language` when Yono tells the language by itself.
 pub const AUTOMATIC: &str = "auto";
 
-const DAY: u64 = 24 * 60 * 60;
+pub const DAY: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +46,14 @@ pub struct Settings {
     /// Also listen for the names in the window in front.
     pub screen_names: bool,
     pub replacements: Vec<Replacement>,
+    /// Offer names for `words` that the user puts right after a dictation.
+    pub learn: bool,
+    /// Offered, and not wanted.
+    pub unwanted: Vec<String>,
+    /// Look for a new version of Yono once a day.
+    pub updates: bool,
+    /// When it last did, in Unix seconds.
+    pub looked_for_update: u64,
     /// Where to write differently, newest first.
     pub apps: Vec<AppRule>,
 }
@@ -69,6 +77,10 @@ impl Default for Settings {
             words: Vec::new(),
             screen_names: true,
             replacements: Vec::new(),
+            learn: true,
+            unwanted: Vec::new(),
+            updates: true,
+            looked_for_update: 0,
             apps: Vec::new(),
         }
     }
@@ -180,6 +192,10 @@ impl Store {
     /// None on the very first launch.
     pub fn settings(&self) -> Option<Settings> {
         read(&self.dir.join("settings.json")).map(Settings::repair)
+    }
+    /// Where a new version of Yono waits.
+    pub fn update(&self) -> PathBuf {
+        self.dir.join("Yono.zip")
     }
     pub fn models(&self) -> Folder {
         Folder(self.dir.join("models"))

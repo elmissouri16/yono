@@ -18,6 +18,7 @@ use crate::text::{self, Edit, Fit};
 const KEY_V: u16 = 9;
 const KEY_RETURN: u16 = 36;
 const KEY_BACKSPACE: u16 = 51;
+const KEY_ESCAPE: u16 = 53;
 const HARDWARE_STATE: i32 = 1;
 const LEFT_CLICK: u32 = 1;
 const RIGHT_CLICK: u32 = 3;
@@ -43,6 +44,8 @@ const GLANCE: Duration = Duration::from_millis(20);
 const GLANCES: usize = 4;
 /// Bytes of typed text to compare with what is before the cursor.
 const COMPARED: usize = 60;
+/// More characters than this are selected and deleted at once, where the app can.
+const AT_ONCE: usize = 30;
 
 /// How long the app in front gets to read the clipboard before the old contents return.
 const READ_TIME: Duration = Duration::from_millis(500);
@@ -137,6 +140,8 @@ pub struct Last {
 enum Task {
     Paste(Piece, Reply),
     Type(Piece, Reply),
+    /// Take back what was typed since this take.
+    Undo(u64),
     MenuUsed,
 }
 
@@ -160,6 +165,7 @@ impl Paster {
                 objc2::rc::autoreleasepool(|_| match task {
                     Task::Paste(piece, reply) => hand.paste(&piece, reply),
                     Task::Type(piece, reply) => hand.type_out(&piece, reply),
+                    Task::Undo(since) => hand.undo(since),
                     Task::MenuUsed => hand.menu_used(),
                 });
             }
@@ -167,9 +173,12 @@ impl Paster {
         Self { tasks, cancelled }
     }
 
-    /// Drops what is still waiting of this take and all before it.
-    pub fn cancel(&self, take: u64) {
+    /// Drops what is still waiting of this take and all before it, and takes back what was typed from `since` on.
+    pub fn cancel(&self, take: u64, since: Option<u64>) {
         self.cancelled.store(take, Ordering::Release);
+        if let Some(since) = since {
+            self.tasks.send(Task::Undo(since)).ok();
+        }
     }
 
     /// The last clicks were on Yono's own menu, so the cursor is where it was.
@@ -400,6 +409,31 @@ impl Hand {
         }
     }
 
+    /// Deletes all that was typed of a cancelled dictation.
+    fn undo(&mut self, since: u64) {
+        // Letting go of Escape, before this or in the middle of it, moves no cursor.
+        let held = escape_is_down();
+        self.keys = self.keys.wrapping_add(u32::from(!held));
+        if self.take < since || self.typed.is_empty() || !self.look() {
+            return;
+        }
+        self.keys = self.keys.wrapping_add(u32::from(held));
+        if self.typed.chars().count() > AT_ONCE {
+            match select_before(&self.typed) {
+                Some(true) => {
+                    post_key(KEY_BACKSPACE, 0, &[]);
+                    self.typed.clear();
+                }
+                Some(false) => {}
+                None => return,
+            }
+        }
+        while !self.typed.is_empty() && self.look() {
+            post_key(KEY_BACKSPACE, 0, &[]);
+            self.typed.truncate(self.typed.len() - text::keys(&self.typed).last().map_or(0, str::len));
+        }
+    }
+
     /// Opening the menu and choosing from it are two clicks.
     fn menu_used(&mut self) {
         let now = Place::now();
@@ -458,6 +492,10 @@ fn glances() -> impl Iterator<Item = ()> {
     })
 }
 
+fn select_before(text: &str) -> Option<bool> {
+    if cfg!(test) { Some(false) } else { screen::select_before(text) }
+}
+
 fn before_cursor() -> Option<String> {
     around_cursor().map(|(before, _)| before)
 }
@@ -503,6 +541,11 @@ fn keys_pressed() -> u32 {
         (released, MOVING.iter().filter(|key| CGEventSourceKeyState(HARDWARE_STATE, **key)).count() as u32)
     };
     released.wrapping_add(held).wrapping_sub(ours)
+}
+
+fn escape_is_down() -> bool {
+    // SAFETY: reads the window server's state.
+    !cfg!(test) && unsafe { CGEventSourceKeyState(HARDWARE_STATE, KEY_ESCAPE) }
 }
 
 /// The key that was just released was the shortcut's.
@@ -788,6 +831,27 @@ mod tests {
         hand.menu_used();
         hand.type_out(&piece(Edit { erase: 5, ..Edit::default() }), Box::new(|_| {}));
         assert_eq!(shows(1), "Move it to Thursday.");
+    }
+
+    #[test]
+    fn escape_takes_back_what_was_typed() {
+        write_in(1, "Mine. ");
+        let mut hand = Hand::default();
+        let piece = |take, erase, text: &str| Piece { take, edit: Edit { erase, text: text.into(), ..Edit::default() }, ..Piece::default() };
+        hand.type_out(&piece(1, 0, "One. "), Box::new(|_| {}));
+        hand.type_out(&piece(2, 0, "can you moov"), Box::new(|_| {}));
+        hand.type_out(&piece(2, 2, "ve it to Thursday, please 👍🏽"), Box::new(|_| {}));
+        assert_eq!(shows(1), "Mine. One. can you move it to Thursday, please 👍🏽");
+        hand.cancelled.store(2, Ordering::Release);
+        hand.undo(2);
+        assert_eq!(shows(1), "Mine. One. ");
+        // Not the one before, and nothing after a click elsewhere.
+        hand.undo(2);
+        hand.type_out(&piece(3, 0, "three"), Box::new(|_| {}));
+        go(1, 1);
+        hand.undo(3);
+        assert_eq!(shows(1), "Mine. One. three");
+        go(1, 0);
     }
 
     #[test]

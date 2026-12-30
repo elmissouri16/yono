@@ -8,6 +8,7 @@ mod cloud;
 mod dictionary;
 mod engine;
 mod large;
+mod learn;
 mod macos;
 mod memory;
 mod mic;
@@ -19,6 +20,7 @@ mod session;
 mod store;
 mod text;
 mod ui;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -112,7 +114,7 @@ fn run() {
 
     let tray = Rc::new(RefCell::new(None));
     if !headless {
-        *tray.borrow_mut() = menu_bar(&handle, &state.settings);
+        *tray.borrow_mut() = menu_bar(&handle, &state);
     }
     let shown = tray.clone();
     let was_listening = Cell::new(false);
@@ -122,10 +124,10 @@ fn run() {
         engine: engine::Engine::start(models, first),
         paster: macos::Paster::start(),
         store,
-        on_status: Box::new(move |status, settings| {
+        on_status: Box::new(move |s| {
             if let Some(tray) = shown.borrow().as_ref() {
-                Tray::set_menu(tray, tray_menu(status, settings));
-                let listening = matches!(status, Status::Recording { .. });
+                Tray::set_menu(tray, tray_menu(s));
+                let listening = matches!(s.status(), Status::Recording { .. });
                 if was_listening.replace(listening) != listening {
                     let what = if listening { "Yono is listening" } else { "Yono" };
                     tray.set_tooltip(what);
@@ -146,19 +148,28 @@ fn open(handle: &AppHandle<Yono>) {
     handle.open();
 }
 
-fn menu_bar(handle: &AppHandle<Yono>, settings: &Settings) -> Option<Tray> {
+fn menu_bar(handle: &AppHandle<Yono>, s: &Yono) -> Option<Tray> {
     let handle = handle.clone();
-    let spec = TraySpec::new(APP_ID, "Yono", cloud::icon(false)).tooltip("Yono").menu(tray_menu(Status::Idle, settings));
+    let spec = TraySpec::new(APP_ID, "Yono", cloud::icon(false)).tooltip("Yono").menu(tray_menu(s));
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&handle),
         TrayEvent::Menu(id) => match id.as_str() {
             "dictate" => handle.update(|s, tx| s.toggle_from_menu(tx)),
             "paste" => handle.update(|s, _| s.paste_last()),
             "open" => open(&handle),
+            "update" => {
+                handle.update(|s, _| {
+                    s.page = Page::Settings;
+                    s.get_update();
+                });
+                open(&handle);
+            }
             "quit" => handle.quit(),
             id => {
                 if let Some(code) = id.strip_prefix(LANGUAGE).map(str::to_owned) {
                     handle.update(move |s, _| s.choose_language(&code));
+                } else if let Some(word) = id.strip_prefix(OFFER).map(str::to_owned) {
+                    handle.update(move |s, _| s.answer_offer(&word, true));
                 }
             }
         },
@@ -169,9 +180,12 @@ fn menu_bar(handle: &AppHandle<Yono>, settings: &Settings) -> Option<Tray> {
 
 /// Starts the id of a language in the menu bar.
 const LANGUAGE: &str = "language:";
+/// And of a word to add to My Words.
+const OFFER: &str = "offer:";
 
-fn tray_menu(status: Status, settings: &Settings) -> Vec<TrayItem> {
-    let recording = matches!(status, Status::Recording { .. });
+fn tray_menu(s: &Yono) -> Vec<TrayItem> {
+    let settings = &s.settings;
+    let recording = matches!(s.status(), Status::Recording { .. });
     let mut dictate = TrayItem::action("dictate", if recording { "Finish Dictation" } else { "Start Dictation" });
     if let Ok(shortcut) = settings.shortcut.parse() {
         dictate = dictate.key_equivalent(shortcut);
@@ -189,6 +203,11 @@ fn tray_menu(status: Status, settings: &Settings) -> Vec<TrayItem> {
         }));
         items.push(TrayItem::Separator);
     }
+    if !s.offers.is_empty() {
+        items.extend(s.offers.iter().map(|o| TrayItem::action(format!("{OFFER}{}", o.word), format!("Add \u{201c}{}\u{201d} to My Words", o.word))));
+        items.push(TrayItem::Separator);
+    }
+    items.extend(s.update.found().map(|version| TrayItem::action("update", format!("Update to {version}"))));
     items.extend([TrayItem::action("open", "Open Yono"), TrayItem::action("quit", "Quit Yono")]);
     items
 }
@@ -276,6 +295,12 @@ const SCENES: &[Scene<Yono>] = &[
         s.page = Page::Words;
         s.settings.words = ["Claude Code", "Coolify", "Kubernetes", "PostgreSQL"].map(str::to_owned).to_vec();
     }),
+    ("words-offers", |s| {
+        s.page = Page::Words;
+        s.settings.words = ["Claude Code", "Kubernetes"].map(str::to_owned).to_vec();
+        let offer = |heard: &str, word: &str| learn::Correction { word: word.into(), heard: heard.into() };
+        s.offers = vec![offer("cool if I", "Coolify"), offer("um brella", "Umbrel")];
+    }),
     ("replacements", |s| {
         sample(s);
         s.page = Page::Replacements;
@@ -300,6 +325,14 @@ const SCENES: &[Scene<Yono>] = &[
         s.fetch_failed = Some(("ja", "The download failed. Check your connection and try again.".into()));
     }),
     ("settings", |s| s.page = Page::Settings),
+    ("update", |s| {
+        sample(s);
+        s.update = update::Update::Found(update::Release::sample());
+    }),
+    ("settings-update", |s| {
+        s.page = Page::Settings;
+        s.update = update::Update::Fetching { id: 0, release: update::Release::sample(), part: 0.42, _download: packs::Download::sample() };
+    }),
     ("settings-fetching", |s| {
         s.page = Page::Settings;
         s.fetching.push(app::Fetching::sample(app::ACCURATE, 0.42));

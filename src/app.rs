@@ -1,5 +1,8 @@
 //! Yono's state, and everything that changes it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -15,12 +18,14 @@ use crate::dictionary;
 use crate::macos::{self, Inserted, Last, Paster, Piece};
 use crate::mic::Take;
 use crate::large;
+use crate::learn::{self, Correction};
 use crate::packs::{self, Download, Pack};
 use crate::pill::{Mode, Pill};
 use crate::screen::{self, Seen};
 use crate::session::{Effect, Input, Said, Session, Status};
 use crate::store::{self, AUTOMATIC, AppRule, Entry, Settings, Store, Typing};
 use crate::text::{self, Edit, Replacement, Style, Typed};
+use crate::update::{self, Release, Update};
 
 /// How often to look for a permission granted in System Settings.
 const PERMISSION_CHECK: f64 = 1.0;
@@ -30,6 +35,12 @@ const MICROPHONE_CHECK: Duration = Duration::from_millis(500);
 const AGE_CHECK: f64 = 30.0;
 /// Bytes of earlier dictations that "scratch that" can go back.
 const WRITTEN: usize = 4000;
+/// Dictations that may still be corrected.
+const RECENT: usize = 5;
+/// Corrections to offer at a time.
+const OFFERS: usize = 5;
+/// The clipboard gets its old contents back before Yono ends for an update.
+const BEFORE_RESTART: Duration = Duration::from_secs(2);
 /// How long a Copy button says it copied.
 pub const COPIED: f64 = 1.6;
 
@@ -74,7 +85,7 @@ pub struct Services {
     pub on_status: OnStatus,
 }
 
-type OnStatus = Box<dyn Fn(Status, &Settings)>;
+type OnStatus = Box<dyn Fn(&Yono)>;
 
 /// A take from its start until its text is in.
 struct Dictation {
@@ -118,6 +129,9 @@ pub struct Yono {
     /// The language that couldn't be downloaded, and why. Or why the large model couldn't, or doesn't work.
     pub fetch_failed: Option<(&'static str, String)>,
     pub new_word: TextEdit,
+    /// Names to add to My Words, from what the user corrected.
+    pub offers: Vec<Correction>,
+    pub update: Update,
     pub new_from: TextEdit,
     pub new_to: TextEdit,
     pub recorder: ShortcutRecorderState,
@@ -142,12 +156,22 @@ pub struct Yono {
     dictations: Vec<Dictation>,
     /// The end of what was dictated since launch, for "scratch that".
     written: String,
+    /// The last dictations as they were written, for corrections.
+    recent: Vec<String>,
+    /// Goes up with each dictation, so that nobody goes on watching the one before.
+    watched: Arc<AtomicU64>,
     fetches: u64,
     listening: bool,
     shortcut_id: Option<ShortcutId>,
-    escape_id: Option<ShortcutId>,
+    escape_ids: Vec<ShortcutId>,
     next_permission_check: f64,
     next_age_check: f64,
+}
+
+/// Escape alone, and with what is held down for `shortcut`.
+fn escapes(shortcut: &str) -> impl Iterator<Item = Shortcut> {
+    let held = shortcut.rsplit_once('+').map(|(held, _)| format!("{held}+escape"));
+    std::iter::once("escape".to_owned()).chain(held).filter_map(|s| s.parse().ok())
 }
 
 /// The app that a dictation goes to.
@@ -187,6 +211,8 @@ impl Yono {
             fetching: Vec::new(),
             fetch_failed: None,
             new_word: TextEdit::new(""),
+            offers: Vec::new(),
+            update: Update::default(),
             new_from: TextEdit::new(""),
             new_to: TextEdit::new(""),
             shortcut_owner: None,
@@ -203,10 +229,12 @@ impl Yono {
             takes: 0,
             dictations: Vec::new(),
             written: String::new(),
+            recent: Vec::new(),
+            watched: Arc::default(),
             fetches: 0,
             listening: false,
             shortcut_id: None,
-            escape_id: None,
+            escape_ids: Vec::new(),
             next_permission_check: 0.0,
             next_age_check: 0.0,
         }
@@ -221,10 +249,7 @@ impl Yono {
 
     pub fn feed(&mut self, input: Input, tx: &mut Tx) {
         if input == Input::Cancel {
-            self.dictations.clear();
-            if let Some(services) = &self.services {
-                services.paster.cancel(self.takes);
-            }
+            self.drop_dictations();
         }
         let effect = self.session.step(input, tx.clock());
         let mut notice = None;
@@ -242,9 +267,21 @@ impl Yono {
         self.show_status(notice);
     }
 
+    /// Deletes again what was typed. In History it can still be found.
+    fn drop_dictations(&mut self) {
+        let dropped = std::mem::take(&mut self.dictations);
+        if let Some(services) = &self.services {
+            services.paster.cancel(self.takes, dropped.iter().map(|d| d.take).min());
+        }
+        for d in dropped {
+            self.remember(d.style.write(d.typed.into_text().trim()));
+        }
+    }
+
     fn start_take(&mut self) {
         let Some(services) = &self.services else { return };
         self.takes += 1;
+        self.watched.fetch_add(1, Ordering::Relaxed);
         self.listening = false;
         let take = self.takes;
         // Without access, all the text waits on the clipboard at the end instead.
@@ -371,13 +408,58 @@ impl Yono {
         text::append(&mut self.written, &said.text);
         let old = self.written.len().saturating_sub(WRITTEN);
         self.written.drain(..self.written.ceil_char_boundary(old));
+        self.watch(&written);
+        self.remember(written);
+    }
+
+    /// Puts `text` in History.
+    fn remember(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
         self.now = store::now();
         if self.settings.keep_days != Some(0) {
             let id = self.history.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-            self.history.insert(0, Entry { id, at: self.now, text: written });
+            self.history.insert(0, Entry { id, at: self.now, text });
         }
         store::prune(&mut self.history, self.settings.keep_days, self.now);
         self.save_history();
+    }
+
+    /// Looks for a while whether the user corrects a name in what was just written.
+    fn watch(&mut self, written: &str) {
+        self.recent.insert(0, written.to_owned());
+        self.recent.truncate(RECENT);
+        let Some(services) = self.services.as_ref().filter(|_| self.settings.learn && self.permissions.paste) else { return };
+        let (handle, mine) = (services.handle.clone(), self.watched.load(Ordering::Relaxed));
+        learn::watch(self.recent.clone(), self.watched.clone(), mine, move |found| handle.update(move |s, _| s.offer(found)));
+    }
+
+    /// Asks whether to listen for a word that the user corrected.
+    fn offer(&mut self, found: Correction) {
+        let same = |w: &String| w.to_lowercase() == found.word.to_lowercase();
+        let known = self.settings.words.contains(&found.word) || self.settings.unwanted.iter().any(same);
+        if !self.settings.learn || known || self.offers.iter().any(|o| same(&o.word)) {
+            return;
+        }
+        let notice = format!("Add \u{201c}{}\u{201d} to My Words? It's in the menu bar.", found.word);
+        self.offers.insert(0, found);
+        self.offers.truncate(OFFERS);
+        self.show_status((self.session.status() == Status::Idle).then_some(notice));
+    }
+
+    /// Adds an offered word to My Words, or never offers it again.
+    pub fn answer_offer(&mut self, word: &str, add: bool) {
+        self.offers.retain(|o| o.word != word);
+        let word = word.to_owned();
+        self.change(|s| {
+            if !add {
+                s.unwanted.push(word);
+            } else if s.words.len() < MOST_WORDS {
+                s.words.retain(|w| w.to_lowercase() != word.to_lowercase());
+                s.words.insert(0, word);
+            }
+        });
     }
 
     /// `edit`, with what the paster needs to know about it.
@@ -452,18 +534,142 @@ impl Yono {
                 p.set(mode, tx);
             }
         });
-        (services.on_status)(status, &self.settings);
+        (services.on_status)(self);
         // Escape belongs to other apps except while there is something to cancel.
         if status == Status::Idle {
-            if let Some(id) = self.escape_id.take() {
+            for id in self.escape_ids.drain(..) {
                 services.handle.unregister_shortcut(id).ok();
             }
-        } else if self.escape_id.is_none()
-            && let Ok(escape) = "escape".parse()
-        {
-            let registered = services.handle.register_shortcut(escape, |s: &mut Yono, tx| s.feed(Input::Cancel, tx));
-            self.escape_id = registered.inspect_err(|e| eprintln!("yono: Escape can't cancel: {e}")).ok();
+            self.restart_soon();
+        } else if self.escape_ids.is_empty() {
+            for escape in escapes(&self.settings.shortcut) {
+                let registered = services.handle.register_shortcut(escape, |s: &mut Yono, tx| s.feed(Input::Cancel, tx));
+                self.escape_ids.extend(registered.inspect_err(|e| eprintln!("yono: Escape can't cancel: {e}")).ok());
+            }
         }
+    }
+
+    pub fn status(&self) -> Status {
+        self.session.status()
+    }
+
+    fn refresh_menu(&self) {
+        if let Some(services) = &self.services {
+            (services.on_status)(self);
+        }
+    }
+
+    // Updates
+
+    /// Looks for a new version. Unasked, only once a day, and not a word when that fails.
+    pub fn look_for_update(&mut self, asked: bool) {
+        let due = self.settings.updates && store::now().saturating_sub(self.settings.looked_for_update) >= store::DAY;
+        if self.update.is_busy() || !(asked || due) {
+            return;
+        }
+        let Some(services) = &self.services else { return };
+        let handle = services.handle.clone();
+        if asked {
+            self.update = Update::Looking;
+        }
+        std::thread::spawn(move || {
+            let found = update::look();
+            handle.update(move |s, _| s.looked(found, asked));
+        });
+    }
+
+    fn looked(&mut self, found: Result<Option<Release>, String>, asked: bool) {
+        // The user may have asked in the meantime.
+        if !asked && self.update.is_busy() {
+            return;
+        }
+        if found.is_ok() {
+            self.change(|s| s.looked_for_update = store::now());
+        }
+        self.update = match found {
+            Ok(Some(release)) => Update::Found(release),
+            Ok(None) => Update::Newest,
+            Err(why) if asked => Update::Failed(why),
+            Err(_) => return,
+        };
+        self.refresh_menu();
+    }
+
+    /// Downloads the version that was found, puts it in the place of this one and starts it.
+    pub fn get_update(&mut self) {
+        let Update::Found(release) = &self.update else { return };
+        let release = release.clone();
+        let Some(services) = &self.services else { return };
+        let app = match update::my_app() {
+            Ok(app) => app,
+            Err(why) => return self.update = Update::Failed(why),
+        };
+        let zip = self.store().map_or_else(|| std::env::temp_dir().join("Yono.zip"), Store::update);
+        self.fetches += 1;
+        let (id, part, done) = (self.fetches, services.handle.clone(), services.handle.clone());
+        let _download = packs::download(
+            zip.clone(),
+            release.source(),
+            move |now| {
+                part.update(move |s, _| {
+                    if let Update::Fetching { id: current, part, .. } = &mut s.update
+                        && *current == id
+                    {
+                        *part = now;
+                    }
+                });
+            },
+            move |result| done.update(move |s, _| s.update_fetched(id, result, zip, app)),
+        );
+        self.update = Update::Fetching { id, release, part: 0.0, _download };
+        self.refresh_menu();
+    }
+
+    fn update_fetched(&mut self, id: u64, result: Result<(), String>, zip: PathBuf, app: PathBuf) {
+        // A stopped one is no longer here.
+        let release = match &self.update {
+            Update::Fetching { id: current, release, .. } if *current == id => release.clone(),
+            _ => return,
+        };
+        if let Err(why) = result {
+            return self.update = Update::Failed(why);
+        }
+        self.update = Update::Installing;
+        let Some(services) = &self.services else { return };
+        let handle = services.handle.clone();
+        std::thread::spawn(move || {
+            let result = update::install(&zip, &app, &release);
+            handle.update(move |s, _| {
+                s.update = result.map_or_else(Update::Failed, |()| Update::Installed(app));
+                s.restart_soon();
+            });
+        });
+    }
+
+    /// Stops the download. The version stays on offer.
+    pub fn stop_update(&mut self) {
+        if let Update::Fetching { release, .. } = &self.update {
+            self.update = Update::Found(release.clone());
+            self.refresh_menu();
+        }
+    }
+
+    /// Starts the new version, but never in the middle of a dictation.
+    fn restart_soon(&self) {
+        let (Update::Installed(_), Some(services)) = (&self.update, &self.services) else { return };
+        let handle = services.handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(BEFORE_RESTART);
+            handle.update(|s, _| {
+                if s.session.status() != Status::Idle {
+                    return; // `show_status` calls this again.
+                }
+                if let (Update::Installed(app), Some(services)) = (std::mem::take(&mut s.update), &s.services) {
+                    update::open_after_me(&app);
+                    services.handle.quit();
+                }
+            });
+        });
     }
 
     // Settings
@@ -474,9 +680,7 @@ impl Yono {
         if let Some(store) = self.store() {
             store.save_settings(&self.settings);
         }
-        if let Some(services) = &self.services {
-            (services.on_status)(self.session.status(), &self.settings);
-        }
+        self.refresh_menu();
     }
 
     // Languages
@@ -500,8 +704,8 @@ impl Yono {
         self.fetches += 1;
         let (id, part, done) = (self.fetches, services.handle.clone(), services.handle.clone());
         let download = packs::download(
-            &folder,
-            pack,
+            folder.path(pack),
+            pack.into(),
             move |now| {
                 part.update(move |s, _| {
                     if let Some(f) = s.fetching.iter_mut().find(|f| f.id == id) {
@@ -796,6 +1000,10 @@ pub fn setup(s: &mut Yono, _: Waker) {
     // The system takes shortcuts only once the app loop runs, which is after setup returns.
     services.handle.update(|s, _| s.register_saved());
     s.load_devices();
+    let handle = services.handle.clone();
+    if !rune::is_headless() {
+        update::remind(move || handle.update(|s, _| s.look_for_update(false)));
+    }
 }
 
 pub fn poll(s: &mut Yono, now: f64, tx: &mut Tx) -> bool {
@@ -840,6 +1048,36 @@ pub fn poll(s: &mut Yono, now: f64, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_dictation_stays_in_history() {
+        let mut s = Yono::new(Settings::default(), Vec::new());
+        let dictation = |take, typed: Typed| Dictation { take, job: None, typing: Typing::Instant, style: Style::Usual, typed };
+        s.dictations.push(dictation(1, Typed::new(Style::Usual)));
+        s.drop_dictations();
+        assert!(s.history.is_empty(), "nothing was typed");
+        let mut typed = Typed::new(Style::Usual);
+        typed.sentence("Can you move it?");
+        s.dictations.push(dictation(2, typed));
+        s.drop_dictations();
+        assert_eq!((s.history[0].text.as_str(), s.dictations.len()), ("Can you move it?", 0));
+    }
+
+    #[test]
+    fn a_word_is_offered_once_and_a_refusal_lasts() {
+        let mut s = Yono::new(Settings::default(), Vec::new());
+        let offer = |s: &mut Yono, word: &str| {
+            s.offer(Correction { word: word.into(), heard: "x".into() });
+            s.offers.iter().map(|o| o.word.clone()).collect::<Vec<_>>()
+        };
+        offer(&mut s, "Coolify");
+        assert_eq!(offer(&mut s, "Coolify"), ["Coolify"]);
+        assert_eq!(offer(&mut s, "Umbrel"), ["Umbrel", "Coolify"]);
+        s.answer_offer("Coolify", true);
+        s.answer_offer("Umbrel", false);
+        assert_eq!((s.settings.words.clone(), s.offers.len()), (vec!["Coolify".to_owned()], 0));
+        assert!(offer(&mut s, "Coolify").is_empty() && offer(&mut s, "Umbrel").is_empty());
+    }
 
     #[test]
     fn words_are_added_once_and_only_as_many_as_fit() {
