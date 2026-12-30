@@ -1,7 +1,7 @@
 //! The parts of macOS Rune doesn't cover: pasting into another app, and the permission for it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +21,9 @@ const KEY_BACKSPACE: u16 = 51;
 const HARDWARE_STATE: i32 = 1;
 const LEFT_CLICK: u32 = 1;
 const RIGHT_CLICK: u32 = 3;
+const KEY_UP: u32 = 11;
+/// The arrows, Home, End, Page Up and Page Down.
+const MOVING: [u16; 8] = [123, 124, 125, 126, 115, 119, 116, 121];
 const SHIFT: u64 = 1 << 17;
 /// The most UTF-16 units one key event may carry.
 const EVENT_TEXT: usize = 20;
@@ -31,6 +34,15 @@ const PRIVATE_STATE: i32 = -1;
 const SESSION_STATE: i32 = 0;
 const HID_TAP: u32 = 0;
 const QOS_USER_INITIATED: u32 = 0x19;
+
+/// Released keys that weren't the user's writing: Yono's own, and the shortcut.
+static NOT_WRITING: AtomicU32 = AtomicU32::new(0);
+/// How often, and how many times, to look again before believing that the cursor has moved: key presses take a moment to
+/// arrive, both in the app and in the count.
+const GLANCE: Duration = Duration::from_millis(20);
+const GLANCES: usize = 4;
+/// Bytes of typed text to compare with what is before the cursor.
+const COMPARED: usize = 60;
 
 /// How long the app in front gets to read the clipboard before the old contents return.
 const READ_TIME: Duration = Duration::from_millis(500);
@@ -47,6 +59,7 @@ unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> *mut c_void;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventSourceCounterForEventType(state: i32, kind: u32) -> u32;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, down: bool) -> *mut c_void;
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *mut c_void);
@@ -268,6 +281,7 @@ fn press_command_v() -> bool {
                 break;
             }
             CGEventSetFlags(event, COMMAND);
+            NOT_WRITING.fetch_add(u32::from(!down), Ordering::SeqCst);
             CGEventPost(HID_TAP, event);
             CFRelease(event);
             std::thread::sleep(Duration::from_millis(10));
@@ -282,11 +296,15 @@ fn press_command_v() -> bool {
 /// What the paster remembers from one piece to the next.
 #[derive(Default)]
 struct Hand {
+    /// The one being typed.
+    take: u64,
     place: Option<Place>,
-    /// Characters typed there so far. What is before them is the user's own.
-    typed: usize,
-    /// The place before that, and the characters typed there.
-    left: Option<(Place, usize)>,
+    /// The text typed there so far. What is before it is the user's own.
+    typed: String,
+    /// The user's key presses until then.
+    keys: u32,
+    /// The place before that, and the text typed there.
+    left: Option<(Place, String)>,
     cancelled: Arc<AtomicU64>,
     /// How the take in progress fits in.
     fit: Option<(u64, Fit)>,
@@ -319,13 +337,18 @@ impl Hand {
     }
 
     fn type_out(&mut self, piece: &Piece, reply: Reply) {
+        if self.take != piece.take {
+            // What was typed before this take is finished, and what was pressed doesn't matter.
+            (self.take, self.keys, self.typed, self.left) = (piece.take, keys_pressed(), String::new(), None);
+            self.place = Some(Place::now());
+        }
         self.look();
         self.erase(piece.edit.erase, piece.take);
         if self.is_cancelled(piece.take) {
             return;
         }
         if !piece.earlier.is_empty() {
-            (self.fit, self.typed) = (None, 0);
+            (self.fit, self.typed) = (None, String::new());
             if !scratch(&piece.earlier) {
                 reply(Inserted::NotFound);
             }
@@ -335,28 +358,39 @@ impl Hand {
             self.erase(1, piece.take);
         }
         type_text(&text);
-        self.typed += text.chars().count();
+        self.typed += &text;
     }
 
     /// Whether typing still goes where it went before.
     fn look(&mut self) -> bool {
         let place = Place::now();
-        if self.place == Some(place) {
+        // A count that is behind is only late.
+        let pressed = |known: u32| (keys_pressed().wrapping_sub(known) as i32) > 0;
+        // The shortcut's own key may be counted a moment before Yono hears of it.
+        if self.place == Some(place) && !(pressed(self.keys) && glances().all(|()| pressed(self.keys))) {
             return true;
         }
-        self.left = self.place.map(|left| (left, self.typed));
-        (self.place, self.typed) = (Some(place), 0);
+        self.keys = keys_pressed();
+        // The user clicked or pressed something. That may have left the cursor alone, if the app can tell.
+        let here = self.place.is_some_and(|p| p.app == place.app) && !self.typed.is_empty();
+        let written = &self.typed[self.typed.ceil_char_boundary(self.typed.len().saturating_sub(COMPARED))..];
+        if here && glances().any(|()| before_cursor().is_some_and(|before| before.ends_with(written))) {
+            self.place = Some(place);
+            return true;
+        }
+        let typed = std::mem::take(&mut self.typed);
+        self.left = self.place.replace(place).map(|left| (left, typed));
         false
     }
 
     /// Deletes what was typed here, and nothing else.
     fn erase(&mut self, count: usize, take: u64) {
-        for _ in 0..count.min(self.typed) {
-            if self.is_cancelled(take) || !self.look() {
+        for _ in 0..count {
+            if self.typed.is_empty() || self.is_cancelled(take) || !self.look() {
                 return;
             }
             post_key(KEY_BACKSPACE, 0, &[]);
-            self.typed -= 1;
+            self.typed.pop();
         }
     }
 
@@ -365,7 +399,7 @@ impl Hand {
         let now = Place::now();
         let same = |place: Place| place.app == now.app && now.clicks.wrapping_sub(place.clicks) <= 2;
         if let Some((_, typed)) = self.left.take_if(|(place, _)| same(*place)) {
-            self.typed += typed;
+            self.typed.insert_str(0, &typed);
         } else if !self.place.is_some_and(same) {
             return;
         }
@@ -392,6 +426,46 @@ impl Hand {
         }
         (text, typed)
     }
+}
+
+/// Now, and then a few times more.
+fn glances() -> impl Iterator<Item = ()> {
+    (0..GLANCES).map(|i| {
+        if i > 0 {
+            std::thread::sleep(GLANCE);
+        }
+    })
+}
+
+fn before_cursor() -> Option<String> {
+    #[cfg(test)]
+    if let Some(before) = tests::before() {
+        return before;
+    }
+    screen::around_cursor().map(|(before, _)| before)
+}
+
+/// Keys the user pressed so far. Released ones are counted: a key that is held, as the shortcut is, counts as pressed again
+/// and again.
+fn keys_pressed() -> u32 {
+    #[cfg(test)]
+    if let Some(keys) = tests::keys() {
+        return keys;
+    }
+    // Read first, so that a key posted in between makes the count late and not high.
+    let ours = NOT_WRITING.load(Ordering::SeqCst);
+    // SAFETY: both only read the window server's state.
+    let (released, held) = unsafe {
+        let released = CGEventSourceCounterForEventType(HARDWARE_STATE, KEY_UP);
+        // An arrow moves the cursor for as long as it is down.
+        (released, MOVING.iter().filter(|key| CGEventSourceKeyState(HARDWARE_STATE, **key)).count() as u32)
+    };
+    released.wrapping_add(held).wrapping_sub(ours)
+}
+
+/// The key that was just released was the shortcut's.
+pub fn shortcut_released() {
+    NOT_WRITING.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Deletes sentences written earlier. Whether they were there.
@@ -475,6 +549,7 @@ fn post_key(key: u16, flags: u64, text: &[u16]) {
             if !text.is_empty() {
                 CGEventKeyboardSetUnicodeString(event, text.len(), text.as_ptr());
             }
+            NOT_WRITING.fetch_add(u32::from(!down), Ordering::SeqCst);
             CGEventPost(HID_TAP, event);
             CFRelease(event);
             std::thread::sleep(Duration::from_millis(2));
@@ -516,10 +591,14 @@ pub fn sha1(bytes: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     thread_local! {
+        /// Keys the user pressed.
+        static KEYS: Cell<u32> = const { Cell::new(0) };
+        /// What the app says is before the cursor. None: it doesn't tell.
+        static BEFORE: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Where typing goes, and what each app shows.
         pub static SCREENS: RefCell<(Place, HashMap<i32, String>)> = RefCell::new((Place { app: 1, clicks: 0 }, HashMap::new()));
     }
@@ -539,6 +618,14 @@ mod tests {
             }
         });
         true
+    }
+
+    pub fn keys() -> Option<u32> {
+        Some(KEYS.get())
+    }
+
+    pub fn before() -> Option<Option<String>> {
+        Some(BEFORE.with_borrow(Clone::clone))
     }
 
     fn go(app: i32, clicks: u32) {
@@ -574,6 +661,29 @@ mod tests {
         hear(&mut hand, typed.finish("Shall we meet?"));
         assert_eq!(shows(2), format!("{mine}Shall we meet?"));
         assert_eq!(shows(1), "Mine. can you move to Thursday");
+    }
+
+    #[test]
+    fn a_cursor_moved_with_the_keyboard_is_noticed() {
+        let piece = |edit| Piece { take: 1, edit, ..Piece::default() };
+        for (told, meant) in [
+            // Elsewhere, or in an app that doesn't tell: hands off.
+            (Some("Dear Anna, "), "move it to thirstyThursday"),
+            (None, "move it to thirstyThursday"),
+            // Another key, and the cursor is still there.
+            (Some("Mine. move it to thirsty"), "move it to Thursday"),
+        ] {
+            write_in(1, "");
+            BEFORE.set(told.map(str::to_owned));
+            let (mut hand, mut typed) = (Hand::default(), text::Typed::default());
+            hand.type_out(&piece(typed.words("move it to thirsty")), Box::new(|_| {}));
+            KEYS.set(KEYS.get() + 1);
+            hand.type_out(&piece(typed.finish("move it to Thursday")), Box::new(|_| {}));
+            assert_eq!(shows(1), meant, "{told:?}");
+        }
+        // A count that is late, by a key of Yono's own, is no key of the user's.
+        let mut hand = Hand { place: Some(Place::now()), keys: KEYS.get() + 3, typed: "a".into(), ..Hand::default() };
+        assert!(hand.look());
     }
 
     #[test]

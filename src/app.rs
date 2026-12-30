@@ -570,6 +570,9 @@ impl Yono {
             services.handle.register_shortcut(shortcut.clone(), Yono::toggle)
         } else {
             services.handle.register_hold_shortcut(shortcut.clone(), |s: &mut Yono, event, tx| {
+                if event.phase == ShortcutPhase::Released {
+                    macos::shortcut_released();
+                }
                 s.feed(if event.phase == ShortcutPhase::Pressed { Input::Press } else { Input::Release }, tx);
             })
         };
