@@ -163,8 +163,10 @@ pub struct Typed {
     doubt: String,
 }
 
-/// Deleting more than this takes so long that the speech gets ahead: a key press takes 5 ms.
+/// Deleting more than this is easy to see, a key press takes 5 ms. So it isn't done for a comma, and never on one guess.
 const FAR: usize = 30;
+/// What may be deleted for every guess: about the last two words.
+const NEAR: usize = 12;
 
 impl Typed {
     /// The unfinished sentence so far, replacing the last one.
@@ -176,24 +178,57 @@ impl Typed {
         if self.all.starts_with(&next) || !next[self.done..].chars().all(erasable) {
             return Edit::default();
         }
-        if !self.far(&next) {
+        // The guess may change its mind about a word it heard long ago, and then again. That waits for the end of the
+        // sentence, and here only what comes after is of interest.
+        let near = self.follow(&next[self.done..]);
+        if self.all.starts_with(&near) {
             self.doubt.clear();
-            return self.change(next);
+            return Edit::default();
         }
-        // A comma or a capital can wait until the sentence is finished.
-        let near = self.all[..self.done].to_owned() + &reword(&self.all[self.done..], &next[self.done..]);
-        if !self.far(&near) {
+        if self.deletes(&near) <= NEAR {
             self.doubt.clear();
-            return if self.all.starts_with(&near) { Edit::default() } else { self.change(near) };
+            return self.change(near);
         }
-        // Other words have to be heard twice.
-        let again = common(&self.doubt, &next) > common(&self.all, &next);
-        self.doubt = if again { String::new() } else { next.clone() };
-        if again { self.change(next) } else { Edit::default() }
+        // Too different to follow: it has to be heard twice.
+        let again = common(&self.doubt, &near) > common(&self.all, &near);
+        self.doubt = if again { String::new() } else { near.clone() };
+        if again { self.change(near) } else { Edit::default() }
     }
 
-    fn far(&self, next: &str) -> bool {
-        self.all[common(&self.all, next)..].chars().count() > FAR
+    /// What is there, changed to `open` as far as that deletes little, and with its new words.
+    fn follow(&self, open: &str) -> String {
+        let (old, new): (Vec<_>, Vec<_>) = (self.all[self.done..].split(' ').collect(), open.split(' ').collect());
+        let mut best = self.all[..self.done].to_owned() + open;
+        for (i, j) in in_both(&old, &new) {
+            // With this word as it is now, or as it was.
+            for own in [0, 1] {
+                if self.deletes(&best) <= NEAR {
+                    return best;
+                }
+                let words: Vec<_> = old[..i + own].iter().chain(&new[j + own..]).copied().collect();
+                best = self.all[..self.done].to_owned() + &words.join(" ");
+            }
+        }
+        best
+    }
+
+    fn deletes(&self, next: &str) -> usize {
+        self.all[common(&self.all, next)..].chars().count()
+    }
+
+    /// `next`, but without a comma or a capital that would delete a lot.
+    fn spared(&self, next: String) -> String {
+        if self.deletes(&next) <= FAR {
+            return next;
+        }
+        let (old, new): (Vec<_>, Vec<_>) = (self.all.split(' ').collect(), next.split(' ').collect());
+        // Where a sentence ends has to be right.
+        let ends = |word: &str| word.ends_with(['.', '!', '?']);
+        let same = old.iter().zip(&new).take_while(|(a, b)| bare(a) == bare(b) && ends(a) == ends(b)).count();
+        // The end of what is there is near enough to be right.
+        let far = (0..=same).rev().find(|&i| old[i..].iter().map(|w| w.chars().count() + 1).sum::<usize>() > FAR).unwrap_or(0);
+        let spared = old[..far].iter().chain(&new[far..]).copied().collect::<Vec<_>>().join(" ");
+        if self.deletes(&spared) + NEAR < self.deletes(&next) { spared } else { next }
     }
 
     /// The next finished sentence, in place of its unfinished words. The start of the one after it
@@ -204,6 +239,7 @@ impl Typed {
         if next.contains(SCRATCH) {
             return self.settle(&next);
         }
+        let next = self.spared(next);
         self.done = next.len();
         if self.all.strip_prefix(&next).is_some_and(|after| after.starts_with(' ') || next.ends_with(unspaced)) {
             return Edit::default();
@@ -224,8 +260,10 @@ impl Typed {
 
     /// `next` is final.
     fn settle(&mut self, next: &str) -> Edit {
-        self.scratched |= next.contains(SCRATCH);
+        let commanded = next.contains(SCRATCH);
+        self.scratched |= commanded;
         let (next, scratch) = scratch(next);
+        let next = if commanded { next } else { self.spared(next) };
         self.done = next.len();
         if scratch == 0 {
             return self.change(next);
@@ -248,11 +286,32 @@ impl Typed {
     }
 }
 
-/// `new`, but with the words that are in `old` already the way they are there.
-fn reword(old: &str, new: &str) -> String {
-    let bare = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let same = old.split(' ').zip(new.split(' ')).take_while(|(a, b)| bare(a) == bare(b)).count();
-    old.split(' ').take(same).chain(new.split(' ').skip(same)).collect::<Vec<_>>().join(" ")
+fn bare(word: &str) -> String {
+    word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Where the words are that `old` and `new` have in common, in order.
+fn in_both(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
+    let (old, new): (Vec<_>, Vec<_>) = (old.iter().map(|w| bare(w)).collect(), new.iter().map(|w| bare(w)).collect());
+    // How many there are from here on.
+    let mut left = vec![vec![0; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            left[i][j] = if old[i] == new[j] { left[i + 1][j + 1] + 1 } else { left[i + 1][j].max(left[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut both) = (0, 0, Vec::new());
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            both.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if left[i + 1][j] >= left[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    both
 }
 
 /// How many bytes `a` and `b` start with in common, in whole characters.
@@ -303,6 +362,15 @@ fn erasable(c: char) -> bool {
 /// Without the end mark that the model puts after every guess.
 pub fn unended(guess: &str) -> &str {
     guess.trim_end_matches(['.', ',', '?', '!', '…', '。', '，', '？', '！'])
+}
+
+/// A guess without its newest word, unless the guess `before` had that too: the user may be in the middle of it.
+pub fn whole<'a>(before: &str, now: &'a str) -> &'a str {
+    let newest = now.split(' ').count() - 1;
+    if now.ends_with(unspaced) || before.split(' ').nth(newest).is_some_and(|w| bare(w) == bare(now.rsplit(' ').next().unwrap_or_default())) {
+        return now;
+    }
+    unended(now.rsplit_once(' ').map_or("", |(start, _)| start))
 }
 
 /// The start of an unfinished sentence that two guesses in a row agree on, in whole words. The
@@ -758,14 +826,50 @@ mod tests {
             apply(&mut screen, &edit);
         }
         assert_eq!(screen, format!("{long} please send"));
-        // Another word: only when it is heard twice.
-        let other = "can we move the design review to Thursday afternoon please send it";
-        assert_eq!(typed.words(other), Edit::default());
-        apply(&mut screen, &typed.words(other));
-        assert_eq!(screen, other);
-        let last = "Can we, move the design review to Thursday afternoon, please?";
+        // Another word waits for the end of the sentence, and what comes after it doesn't.
+        apply(&mut screen, &typed.words("can we move the design review to Thursday afternoon please send it"));
+        assert_eq!(screen, format!("{long} please send it"));
+        // The last words follow every guess.
+        apply(&mut screen, &typed.words("can we move the design review to Thursday afternoon please sent them now"));
+        assert_eq!(screen, format!("{long} please sent them now"));
+        let last = "Can we move the design review to Thursday afternoon, please?";
         apply(&mut screen, &typed.sentence(last));
         assert_eq!(screen, last);
+        // Something else altogether has to be heard twice.
+        apply(&mut screen, &typed.words("channel buttercup to punk"));
+        assert_eq!(typed.words("Chin up, Playlist for you"), Edit::default());
+        apply(&mut screen, &typed.words("Chin up, Playlist for you"));
+        assert_eq!(screen, format!("{last} Chin up, Playlist for you"));
+    }
+
+    #[test]
+    fn a_comma_far_back_is_not_worth_deleting_a_line() {
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        apply(&mut screen, &typed.words("then all of a sudden and then it broke apart and went off every which way cheap"));
+        let edit = typed.sentence("Then, all of a sudden, and then it broke apart and went off every which way, cheap.");
+        assert!(edit.erase <= FAR, "{edit:?}");
+        apply(&mut screen, &edit);
+        assert_eq!(screen, "then all of a sudden and then it broke apart and went off every which way, cheap.");
+        // For the end of a sentence it is.
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        apply(&mut screen, &typed.words("That seemed very cool but then it was renamed to something else"));
+        apply(&mut screen, &typed.sentence("That seemed very cool. But then it was renamed to something else."));
+        assert_eq!(screen, "That seemed very cool. But then it was renamed to something else.");
+        // And in a short one.
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        apply(&mut screen, &typed.words("no I can come"));
+        apply(&mut screen, &typed.finish("No, I can come."));
+        assert_eq!(screen, "No, I can come.");
+    }
+
+    #[test]
+    fn the_newest_word_is_typed_once_it_is_whole() {
+        assert_eq!(whole("", "This"), "");
+        assert_eq!(whole("This is", "This is work"), "This is");
+        assert_eq!(whole("This is work", "This is working"), "This is");
+        assert_eq!(whole("This is working", "This is, Working"), "This is, Working");
+        assert_eq!(whole("This is working", "This is working, so"), "This is working");
+        assert_eq!(whole("", "你好"), "你好");
     }
 
     #[test]
