@@ -1,0 +1,47 @@
+# Yono
+
+Local voice dictation for the Mac. Hold **⌥ Space**, speak, let go, and the text lands in the app you're using.
+Speech is turned into text on your Mac and never leaves it. Yono uses the internet only to download a language you ask for, from GitHub.
+
+- **Hold** to dictate, or **tap** to start and tap again to stop.
+- **Escape** cancels. Nothing is pasted.
+- History, word replacements, and settings are in the window. Yono itself lives in the menu bar, where its icon
+  turns yellow while it listens.
+- You pick when text appears, in Settings: when you finish, sentence by sentence, or word by word while you speak.
+- 89 languages and variants. English, Russian and Ukrainian are built in; the others are downloaded once (30 to 40 MB)
+  under **Languages**. With more than one, Yono hears which one you speak.
+- "Um" and "uh" are left out, and "new line" or "new paragraph", said on its own, makes one.
+
+Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr).
+
+## Build and run
+
+Needs a Mac and Rust ([rustup](https://rustup.rs) picks the right version by itself).
+
+```sh
+./bundle.sh             # builds target/bundle/Yono.app
+open target/bundle/Yono.app
+```
+
+macOS asks for two permissions: **Microphone**, to hear you, and **Accessibility**, to paste into other apps.
+Without Accessibility, the text is left on the clipboard for you to paste.
+
+`bundle.sh` signs the app with a key that `signing.sh` makes for this Mac the first time, in its own keychain
+(`~/Library/Keychains/yono-signing.keychain-db`), which it adds to your keychain list. That way macOS keeps the
+permissions across builds. `./signing.sh --remove` undoes it. To share the app, sign it with a Developer ID instead:
+`./bundle.sh --sign-identity "Developer ID Application: …"`.
+
+No icon in the menu bar? On a Mac with a notch, a full menu bar hides the ones that don't fit. Hold ⌘ and drag others
+away to make room.
+
+## Check
+
+```sh
+cargo test      # logic, clipboard and a real transcription
+./check.sh      # dictates WAV files through the whole app, without a window or microphone (--network: also downloads French)
+./shots.sh      # renders every screen to target/shots
+target/debug/yono transcribe FILE.wav --language en,ru
+cargo test --release speed -- --ignored --nocapture   # how fast it is here
+```
+
+Settings and history are in `~/Library/Application Support/Yono`. Recordings are never written to disk.

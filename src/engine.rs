@@ -1,0 +1,410 @@
+//! tinyasr on its own thread: it transcribes a take when you stop, or sentence by sentence while
+//! you speak. Models load when first needed, and the last two stay loaded.
+
+use std::io::Read;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use crate::packs::{self, Folder, Pack};
+use crate::store::Typing;
+use crate::text;
+
+pub const SAMPLE_RATE: u32 = tinyasr::SAMPLE_RATE;
+const SECOND: usize = SAMPLE_RATE as usize;
+
+/// Threads for one transcription. More than the fast cores of the smallest Apple chip only waits
+/// on slow ones.
+const THREADS: usize = 4;
+/// Longer takes keep their first ten minutes.
+const LONGEST: usize = SECOND * 600;
+/// Shorter takes hold no words.
+const SHORTEST: usize = SECOND * 3 / 10;
+/// Speech needed before guessing its language.
+const TELLING: usize = SECOND * 2;
+static BUNDLED: &[u8] = include_bytes!("../assets/models/en-ru-uk.tzf.gz");
+static VAD: &[u8] = include_bytes!("../assets/models/silero_vad.onnx.gz");
+static PARAGRAPHS: &[u8] = include_bytes!("../assets/models/tinypar.tpar.gz");
+static LANGUAGE_ID: &[u8] = include_bytes!("../assets/models/tinylid.bin.gz");
+
+/// What the microphone sends the engine. Dropping the sender without `Over` cancels.
+pub enum Audio {
+    Heard(Vec<f32>),
+    Over,
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// One language to write in, or several to choose from.
+    pub languages: Vec<String>,
+    /// What to report before the end.
+    pub typing: Typing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub text: String,
+    /// A finished sentence, after all earlier ones. Otherwise the words of the next one so far.
+    pub finished: bool,
+    pub language: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heard {
+    /// Empty when nobody spoke.
+    pub text: String,
+    /// The part of `text` not reported as finished.
+    pub rest: String,
+    pub language: String,
+}
+
+type Reply = Box<dyn FnOnce(Result<Heard, String>) + Send>;
+
+struct Job {
+    request: Request,
+    audio: Receiver<Audio>,
+    progress: Box<dyn Fn(Progress) + Send>,
+    reply: Reply,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    jobs: Sender<Job>,
+}
+
+impl Engine {
+    /// `first`: the language to have ready before the first key press.
+    pub fn start(folder: Folder, first: String) -> Self {
+        let (jobs, inbox) = channel::<Job>();
+        std::thread::Builder::new()
+            .name("yono-engine".into())
+            .spawn(move || {
+                crate::macos::raise_thread_priority();
+                let mut models = Library::new(folder);
+                models.get(&first).ok();
+                for job in inbox {
+                    if let Some(result) = listen(&mut models, &job).transpose() {
+                        (job.reply)(result);
+                    }
+                }
+            })
+            .expect("the system can start a thread");
+        Self { jobs }
+    }
+
+    /// Listens to what arrives on the returned channel. `reply` runs once, after `Audio::Over`.
+    /// Both callbacks run on the engine's thread.
+    pub fn listen(
+        &self,
+        request: Request,
+        progress: impl Fn(Progress) + Send + 'static,
+        reply: impl FnOnce(Result<Heard, String>) + Send + 'static,
+    ) -> Sender<Audio> {
+        let (ear, audio) = channel();
+        let job = Job { request, audio, progress: Box::new(progress), reply: Box::new(reply) };
+        if let Err(lost) = self.jobs.send(job) {
+            (lost.0.reply)(Err("The speech engine stopped. Quit Yono and open it again.".into()));
+        }
+        ear
+    }
+}
+
+/// The models, loaded as they are asked for.
+pub struct Library {
+    folder: Folder,
+    /// Most recently used first.
+    loaded: Vec<(&'static str, Rc<tinyasr::Models>)>,
+    language_id: Option<tinyasr::lid::Model>,
+}
+
+impl Library {
+    pub fn new(folder: Folder) -> Self {
+        Self { folder, loaded: Vec::new(), language_id: None }
+    }
+
+    /// The model that knows `language`.
+    pub fn get(&mut self, language: &str) -> Result<Rc<tinyasr::Models>, String> {
+        let pack = packs::of(language).ok_or_else(|| format!("Yono doesn't know the language \"{language}\"."))?;
+        let found = match self.loaded.iter().position(|(name, _)| *name == pack.name) {
+            Some(i) => self.loaded.remove(i),
+            None => (pack.name, Rc::new(self.load(pack)?)),
+        };
+        self.loaded.insert(0, found);
+        self.loaded.truncate(2);
+        Ok(self.loaded[0].1.clone())
+    }
+
+    fn load(&self, pack: &Pack) -> Result<tinyasr::Models, String> {
+        let asr = if packs::bundled(pack) {
+            unzip(BUNDLED)?
+        } else {
+            let file = std::fs::read(self.folder.path(pack)).map_err(|_| "Download this language again in Yono.".to_owned())?;
+            unzip(&file)?
+        };
+        let mut models = tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &unzip(VAD)? })?;
+        models.set_para(Some(&unzip(PARAGRAPHS)?))?;
+        models.set_threads(THREADS);
+        Ok(models)
+    }
+
+    /// Which of `languages` is spoken. None without speech.
+    pub fn detect(&mut self, samples: &[f32], languages: &[String]) -> Result<Option<String>, String> {
+        if self.language_id.is_none() {
+            let mut model = tinyasr::lid::Model::from_bytes(&unzip(LANGUAGE_ID)?)?;
+            model.set_vad(&unzip(VAD)?)?;
+            self.language_id = Some(model);
+        }
+        let candidates: Vec<&str> = languages.iter().map(String::as_str).collect();
+        // The first half minute tells as much as the whole.
+        let start = &samples[..samples.len().min(SECOND * 30)];
+        Ok(self.language_id.as_ref().and_then(|m| m.detect(start, &candidates)).map(|(language, _)| language))
+    }
+}
+
+fn unzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(bytes.len() * 5 / 4);
+    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).map_err(|e| format!("The speech model is damaged: {e}"))?;
+    Ok(out)
+}
+
+/// The audio of one take as it arrives.
+struct Ear<'a> {
+    audio: &'a Receiver<Audio>,
+    samples: Vec<f32>,
+    over: bool,
+}
+
+impl Ear<'_> {
+    /// Waits for more and takes all there is. None when the take was cancelled.
+    fn wait(&mut self) -> Option<()> {
+        let mut next = self.audio.recv().ok()?;
+        loop {
+            match next {
+                Audio::Heard(more) => {
+                    let room = LONGEST.saturating_sub(self.samples.len());
+                    self.samples.extend_from_slice(&more[..more.len().min(room)]);
+                }
+                Audio::Over => {
+                    self.over = true;
+                    return Some(());
+                }
+            }
+            match self.audio.try_recv() {
+                Ok(more) => next = more,
+                Err(_) => return Some(()),
+            }
+        }
+    }
+}
+
+/// Follows one take from its first sample to its text. None when it was cancelled.
+fn listen(models: &mut Library, job: &Job) -> Result<Option<Heard>, String> {
+    let languages = &job.request.languages;
+    let mut ear = Ear { audio: &job.audio, samples: Vec::new(), over: false };
+    let mut language = (languages.len() == 1).then(|| languages[0].clone());
+
+    let mut enough = TELLING;
+    while !ear.over {
+        if ear.wait().is_none() {
+            return Ok(None);
+        }
+        if job.request.typing != Typing::AtEnd {
+            if language.is_none() && ear.samples.len() >= enough {
+                language = models.detect(&ear.samples, languages)?;
+                enough = ear.samples.len() + SECOND;
+            }
+            if let Some(language) = language {
+                return by_sentence(&*models.get(&language)?, language, ear, job);
+            }
+        }
+    }
+    if ear.samples.len() < SHORTEST {
+        return Ok(Some(Heard::default()));
+    }
+    if language.is_none() {
+        language = models.detect(&ear.samples, languages)?;
+    }
+    let Some(language) = language else { return Ok(Some(Heard::default())) };
+    let model = models.get(&language)?;
+    let text = transcribe(&model, &ear.samples, &language)?;
+    Ok(Some(Heard { rest: text.clone(), text, language }))
+}
+
+/// Reports sentences as they are finished, and maybe the words before that, and answers with the rest.
+fn by_sentence(models: &tinyasr::Models, language: String, mut ear: Ear, job: &Job) -> Result<Option<Heard>, String> {
+    let mut session = tinyasr::Session::new(models, &language, tinyasr::Options::default())?;
+    let (mut text, mut done, mut guess) = (String::new(), 0, String::new());
+    let report = |text: &str, finished| (job.progress)(Progress { text: text.to_owned(), finished, language: language.clone() });
+    loop {
+        let events = session.push(&ear.samples[done..]);
+        done = ear.samples.len();
+        for event in events {
+            match event {
+                tinyasr::Event::Commit(words) if !words.is_empty() => {
+                    let sentence = joined(&words);
+                    text::append(&mut text, &sentence);
+                    report(&sentence, true);
+                    guess.clear();
+                }
+                tinyasr::Event::Partial { open, .. } if job.request.typing == Typing::ByWord => {
+                    let next = joined(&open);
+                    let sure = text::settled(&guess, &next);
+                    if !sure.is_empty() {
+                        report(sure, false);
+                    }
+                    guess = next;
+                }
+                _ => {}
+            }
+        }
+        if ear.over {
+            break;
+        }
+        if ear.wait().is_none() {
+            return Ok(None);
+        }
+    }
+    let mut rest = String::new();
+    for event in session.finish() {
+        if let tinyasr::Event::Commit(words) = event {
+            text::append(&mut rest, &joined(&words));
+        }
+    }
+    text::append(&mut text, &rest);
+    Ok(Some(Heard { text, rest, language }))
+}
+
+fn joined(words: &[tinyasr::Word]) -> String {
+    text::join(words.iter().map(|w| (w.text.as_str(), w.join)))
+}
+
+/// A finished recording, with full context.
+pub fn transcribe(models: &tinyasr::Models, samples: &[f32], language: &str) -> Result<String, String> {
+    let mut run = tinyasr::Transcription::new(models, language, tinyasr::DEFAULT_BEAM)?;
+    run.push(samples);
+    run.finish();
+    Ok(joined(&run.flatten().collect::<Vec<_>>()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const SHORT: &str = "Hey, can you move the design review to Thursday afternoon? I will send the updated notes before lunch.";
+
+    fn fixture(name: &str) -> Vec<f32> {
+        crate::mic::read_wav(format!("{}/tests/fixtures/{name}.wav", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn library() -> Library {
+        Library::new(Folder("/nonexistent".into()))
+    }
+
+    /// Speaks `samples` to a new engine in 100 ms pieces.
+    fn speak(request: Request, samples: &[f32]) -> (Heard, Vec<Progress>) {
+        let engine = Engine::start(Folder("/nonexistent".into()), "en".into());
+        // An empty take is answered once the model is loaded, so the real one is heard live.
+        let (ready, loaded) = channel();
+        engine.listen(request.clone(), |_| {}, move |r| ready.send(r.is_ok()).unwrap()).send(Audio::Over).unwrap();
+        assert!(loaded.recv_timeout(Duration::from_secs(20)).unwrap());
+        let (progress, (answer, answered)) = (Arc::new(Mutex::new(Vec::new())), channel());
+        let seen = progress.clone();
+        let ear = engine.listen(request, move |p| seen.lock().unwrap().push(p), move |r| answer.send(r).unwrap());
+        for piece in samples.chunks(1600) {
+            ear.send(Audio::Heard(piece.to_vec())).unwrap();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        ear.send(Audio::Over).unwrap();
+        let heard = answered.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        let progress = progress.lock().unwrap().clone();
+        (heard, progress)
+    }
+
+    fn request(languages: &[&str], typing: Typing) -> Request {
+        Request { languages: languages.iter().map(|&l| l.to_owned()).collect(), typing }
+    }
+
+    #[test]
+    fn transcribes_speech_and_hears_nothing_in_silence() {
+        let models = library().get("en").unwrap();
+        assert_eq!(models.langs(), packs::PACKS[0].languages.iter().map(|(code, _)| *code).collect::<Vec<_>>());
+        assert_eq!(transcribe(&models, &fixture("short"), "en").unwrap(), SHORT);
+        assert_eq!(transcribe(&models, &vec![0.0; 32_000], "en").unwrap(), "");
+        assert_eq!(transcribe(&models, &[], "en").unwrap(), "");
+        assert!(library().get("xx").is_err());
+        assert!(library().get("fr").is_err(), "not downloaded");
+    }
+
+    #[test]
+    fn sentences_and_the_rest_make_up_the_whole_text() {
+        // A pause after the first sentence, so it is final before the second.
+        let (short, mut both) = (fixture("short"), Vec::new());
+        both.extend_from_slice(&short);
+        both.extend(std::iter::repeat_n(0.0, SECOND * 2));
+        both.extend_from_slice(&short);
+        for typing in [Typing::BySentence, Typing::ByWord] {
+            let (heard, progress) = speak(request(&["en"], typing), &both);
+            assert_eq!(progress.iter().any(|p| !p.finished), typing == Typing::ByWord);
+            // Typed the way the app does it.
+            let (mut typed, mut erased) = (text::Typed::default(), 0);
+            for p in progress {
+                erased += if p.finished { typed.sentence(&p.text) } else { typed.words(&p.text) }.erase;
+            }
+            erased += typed.finish(&heard.rest).erase;
+            assert_eq!(typed.into_text(), heard.text);
+            assert_eq!(heard.text.matches("Thursday afternoon").count(), 2, "{}", heard.text);
+            assert!(erased < heard.text.len() / 10, "{erased} corrected of {}", heard.text.len());
+        }
+    }
+
+    #[test]
+    fn picks_the_language_that_is_spoken() {
+        for (file, language) in [("short", "en"), ("russian", "ru")] {
+            for typing in [Typing::AtEnd, Typing::ByWord] {
+                let (heard, _) = speak(request(&["en", "ru", "uk"], typing), &fixture(file));
+                assert_eq!(heard.language, language, "{}", heard.text);
+            }
+        }
+    }
+
+    #[test]
+    fn silence_and_cancelled_takes_say_nothing() {
+        assert_eq!(speak(request(&["en", "ru"], Typing::ByWord), &vec![0.0; 48_000]).0.text, "");
+        assert_eq!(speak(request(&["en"], Typing::ByWord), &[0.0; 100]).0.text, "");
+        let engine = Engine::start(Folder("/nonexistent".into()), "en".into());
+        let (answer, answered) = channel();
+        drop(engine.listen(request(&["en"], Typing::AtEnd), |_| {}, move |r| answer.send(r).unwrap()));
+        assert!(answered.recv_timeout(Duration::from_secs(5)).is_err(), "no reply after a cancel");
+    }
+
+    /// `cargo test --release speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures at the pace of real speech"]
+    fn speed() {
+        let samples = fixture("short");
+        for (languages, typing) in [(&["en"][..], Typing::AtEnd), (&["en"], Typing::ByWord), (&["en", "ru"], Typing::ByWord)] {
+            let engine = Engine::start(Folder("/nonexistent".into()), "en".into());
+            std::thread::sleep(Duration::from_secs(1));
+            let ((answer, answered), begun, cpu) = (channel(), std::time::Instant::now(), cpu_seconds());
+            let ear = engine.listen(request(languages, typing), |_| {}, move |r| answer.send(r.unwrap()).unwrap());
+            for piece in samples.chunks(1600) {
+                ear.send(Audio::Heard(piece.to_vec())).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let load = (cpu_seconds() - cpu) / begun.elapsed().as_secs_f64() * 100.0;
+            let over = std::time::Instant::now();
+            ear.send(Audio::Over).unwrap();
+            let heard = answered.recv().unwrap();
+            println!("{languages:?}, {typing:?}: {load:.0}% of one core, text {:?} after the end: {}", over.elapsed(), heard.text);
+        }
+    }
+
+    fn cpu_seconds() -> f64 {
+        unsafe extern "C" {
+            fn clock() -> std::ffi::c_ulong;
+        }
+        // SAFETY: takes nothing and returns this process's CPU time in microseconds.
+        unsafe { clock() as f64 / 1e6 }
+    }
+}

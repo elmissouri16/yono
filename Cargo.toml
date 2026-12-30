@@ -1,0 +1,49 @@
+[package]
+name = "yono"
+version = "0.4.0"
+edition = "2024"
+description = "Local voice dictation: hold a key, speak, and the text lands at your cursor."
+
+[dependencies]
+# Rune is pre-release: keep every Rune crate on this one rev.
+rune = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
+rune-audio = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
+tinyasr = { path = "vendor/tinyasr" }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSSound", "NSWorkspace", "libc"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSProcessInfo"] }
+
+# Speech runs in this crate: a debug build of it would be far too slow to dictate with.
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+# Small dev builds: this machine is short on disk.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+strip = true
+
+[package.metadata.rune.bundle]
+name = "Yono"
+id = "app.yono.Yono"
+icon = "assets/icon/yono.png"
+formats = ["app"]
+category = "public.app-category.productivity"
+resources = ["THIRD_PARTY_NOTICES.md", "vendor/tinyasr/LICENSE"]
+
+[package.metadata.rune.bundle.usage]
+NSMicrophoneUsageDescription = "Yono turns what you say into text. Recordings stay on this Mac and are not saved."
+
+[workspace]
+exclude = ["rune", "vendor/tinyasr"]

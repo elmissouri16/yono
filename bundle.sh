@@ -1,0 +1,13 @@
+#!/bin/zsh
+# Builds target/bundle/Yono.app with Rune's bundler. Extra arguments go to `rune bundle`,
+# such as --format dmg, or --sign-identity with a Developer ID to share the app.
+# Without an identity it signs with a key made for this Mac (signing.sh).
+set -e
+cd ${0:h}
+rune=target/tools/bin/rune
+if [[ ! -x $rune ]]; then
+  rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+  cargo install --quiet --locked --git https://github.com/anomalyco/rune --rev $rev --root target/tools rune-cli
+fi
+[[ "$*" == *--sign-identity* ]] || { ./signing.sh; set -- --sign-identity "Yono Local Signing" "$@" }
+$rune bundle --out-dir target/bundle --entitlements assets/Yono.entitlements "$@"
