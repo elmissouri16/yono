@@ -7,7 +7,7 @@ a language you ask for, from GitHub, or the large model, from Hugging Face.
 - **Hold** to dictate, or **tap** to start and tap again to stop.
 - **Escape** cancels. What was typed while you spoke stays.
 - History, your words, and settings are in the window. Yono itself lives in the menu bar: its icon
-  turns turquoise while it listens, a click opens the window, and a right-click shows the menu. Closing the window leaves
+  turns green while it listens, a click opens the window, and a right-click shows the menu. Closing the window leaves
   Yono running, and takes it out of the Dock.
 - You pick when text appears, in Settings: when you finish, sentence by sentence, word by word, or instantly, the moment
   you say it.
@@ -24,6 +24,8 @@ a language you ask for, from GitHub, or the large model, from Hugging Face.
   makes one.
 - "Scratch that", said on its own, deletes the sentence before it, also one from the last dictation if it is still right
   before the cursor.
+- **Apps** is for writing differently in some of them: without a full stop at the end, as in a chat, or in small letters
+  without punctuation. When text appears can differ there too.
 - In the middle of a sentence, Yono starts without a capital letter and ends without a full stop.
 
 Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr). The large model is NVIDIA's

@@ -1,7 +1,7 @@
 //! What a press, a release and a finished transcription mean. No clocks, devices or windows here:
 //! callers pass the time in and carry out the effects that come back.
 
-use crate::text::Edit;
+use crate::text::{Edit, Style};
 
 /// A press shorter than this is a tap: recording goes on until the next press.
 pub const TAP: f64 = 0.25;
@@ -18,8 +18,10 @@ pub enum Status {
 pub struct Said {
     pub take: u64,
     pub language: String,
-    /// All of it.
+    /// All of it, with all its punctuation.
     pub text: String,
+    /// How it is written in this app.
+    pub style: Style,
     /// What is left to do at the cursor.
     pub edit: Edit,
     /// The rest was typed along the way.

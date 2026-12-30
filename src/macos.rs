@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSSound, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSSound, NSWorkspace};
 use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSString};
 use rune::privacy;
 
@@ -130,6 +130,8 @@ pub struct Last {
     pub text: String,
     /// The user likes a space after it.
     pub space: bool,
+    /// Its full stop was left out, for the app it is in.
+    pub unstopped: bool,
 }
 
 enum Task {
@@ -310,6 +312,8 @@ struct Hand {
     cancelled: Arc<AtomicU64>,
     /// How the take in progress fits in.
     fit: Option<(u64, Fit)>,
+    /// The end of the last dictation, when its full stop was left out.
+    unstopped: String,
 }
 
 impl Hand {
@@ -408,19 +412,34 @@ impl Hand {
         self.place = Some(now);
     }
 
+    /// How a new dictation fits in. Right after one without its full stop, it gets that first: "See you" and "Bye" are two
+    /// sentences.
+    fn fit(&mut self, piece: &Piece) -> Fit {
+        let before = std::mem::take(&mut self.unstopped);
+        let Some((text, after)) = Some(()).filter(|()| piece.fit).and_then(|()| around_cursor()) else { return Fit::default() };
+        let fit = Fit::new(&text, &after);
+        let end = text.strip_suffix(' ').unwrap_or(&text);
+        if before.is_empty() || !end.ends_with(&before) {
+            return fit;
+        }
+        // The space that Yono put there itself.
+        if end.len() < text.len() {
+            post_key(KEY_BACKSPACE, 0, &[]);
+        }
+        fit.stopping()
+    }
+
     /// What to write for `piece`, and whether to delete the full stop written before.
     fn suited(&mut self, piece: &Piece) -> (String, bool) {
         let known = self.fit.filter(|(take, _)| *take == piece.take).map(|(_, fit)| fit);
-        let fit = known.unwrap_or_else(|| {
-            let around = if piece.fit { screen::around_cursor() } else { None };
-            around.map(|(before, after)| Fit::new(&before, &after)).unwrap_or_default()
-        });
+        let fit = known.unwrap_or_else(|| self.fit(piece));
         self.fit = Some((piece.take, fit));
         let mut text = piece.edit.text.clone();
         if piece.edit.first {
             text = if known.is_none() { fit.first(&text, piece.small) } else { fit.again(&text, piece.small) };
         }
         let Some(last) = piece.last.as_ref().filter(|l| !l.text.trim().is_empty()) else { return (text, false) };
+        self.unstopped = if last.unstopped { last.text[last.text.ceil_char_boundary(last.text.len().saturating_sub(COMPARED))..].to_owned() } else { String::new() };
         let stop = fit.drops_stop(&last.text);
         let typed = stop && text.pop().is_none();
         if fit.ends_with_space(last.space) {
@@ -440,11 +459,32 @@ fn glances() -> impl Iterator<Item = ()> {
 }
 
 fn before_cursor() -> Option<String> {
+    around_cursor().map(|(before, _)| before)
+}
+
+fn around_cursor() -> Option<(String, String)> {
     #[cfg(test)]
     if let Some(before) = tests::before() {
-        return before;
+        return before.map(|before| (before, String::new()));
     }
-    screen::around_cursor().map(|(before, _)| before)
+    screen::around_cursor()
+}
+
+/// The app in front, by its bundle identifier.
+pub fn front_app() -> Option<String> {
+    objc2::rc::autoreleasepool(|_| Some(NSWorkspace::sharedWorkspace().frontmostApplication()?.bundleIdentifier()?.to_string()))
+}
+
+/// The apps that are open and have windows, with their names, in order. Without Yono.
+pub fn open_apps() -> Vec<(String, String)> {
+    let mut apps: Vec<_> = objc2::rc::autoreleasepool(|_| {
+        let running = NSWorkspace::sharedWorkspace().runningApplications();
+        let shown = running.iter().filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular && a.processIdentifier() != std::process::id() as i32);
+        shown.filter_map(|a| Some((a.bundleIdentifier()?.to_string(), a.localizedName()?.to_string()))).collect()
+    });
+    apps.sort_by_key(|(_, name)| name.to_lowercase());
+    apps.dedup();
+    apps
 }
 
 /// Keys the user pressed so far. Released ones are counted: a key that is held, as the shortcut is, counts as pressed again
@@ -793,7 +833,7 @@ mod tests {
             take: 1,
             edit: Edit { text: text.into(), first, ..Edit::default() },
             small: true,
-            last: last.map(|l| Last { text: l.into(), space: true }),
+            last: last.map(|l| Last { text: l.into(), space: true, unstopped: false }),
             ..Piece::default()
         };
         assert_eq!(hand.suited(&piece("The end.", true, None)), ("the end.".into(), false));
@@ -803,6 +843,37 @@ mod tests {
         // The next one, and an app that doesn't tell.
         let next = Piece { take: 2, ..piece("The end.", true, Some("The end.")) };
         assert_eq!(hand.suited(&next), ("The end. ".into(), false));
+    }
+
+    #[test]
+    fn a_sentence_without_its_full_stop_gets_it_when_the_user_goes_on() {
+        for (screen, told, meant) in [
+            // Right after it, with Yono's own space or without.
+            ("See you ", true, "See you. Bye now "),
+            ("See you", true, "See you. Bye now "),
+            // It was sent, or the app doesn't tell.
+            ("", true, "Bye now "),
+            ("See you ", false, "See you Bye now "),
+        ] {
+            write_in(1, screen);
+            BEFORE.set(told.then(|| screen.to_owned()));
+            let mut hand = Hand { unstopped: "See you".into(), typed: "See you".into(), ..Hand::default() };
+            let mut typed = text::Typed::new(text::Style::Open);
+            let mut hear = |edit, last| hand.type_out(&Piece { take: 1, edit, fit: true, small: true, last, ..Piece::default() }, Box::new(|_| {}));
+            hear(typed.words("But"), None);
+            hear(typed.words("Bye"), None);
+            hear(typed.finish("Bye now."), Some(Last { text: "Bye now".into(), space: true, unstopped: true }));
+            assert_eq!(shows(1), meant);
+            assert_eq!(hand.unstopped, "Bye now");
+        }
+    }
+
+    #[test]
+    fn open_apps_are_listed_once() {
+        let apps = open_apps();
+        assert_eq!(apps.iter().filter(|(id, _)| id == "com.apple.finder").count(), 1, "{} apps", apps.len());
+        assert!(apps.is_sorted_by_key(|(_, name)| name.to_lowercase()));
+        assert!(front_app().is_some_and(|id| id.contains('.')));
     }
 
     #[test]

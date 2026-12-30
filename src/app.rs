@@ -19,8 +19,8 @@ use crate::packs::{self, Download, Pack};
 use crate::pill::{Mode, Pill};
 use crate::screen::{self, Seen};
 use crate::session::{Effect, Input, Said, Session, Status};
-use crate::store::{self, AUTOMATIC, Entry, Settings, Store, Typing};
-use crate::text::{self, Edit, Replacement, Typed};
+use crate::store::{self, AUTOMATIC, AppRule, Entry, Settings, Store, Typing};
+use crate::text::{self, Edit, Replacement, Style, Typed};
 
 /// How often to look for a permission granted in System Settings.
 const PERMISSION_CHECK: f64 = 1.0;
@@ -40,6 +40,7 @@ pub enum Page {
     Languages,
     Words,
     Replacements,
+    Apps,
     Settings,
 }
 
@@ -81,6 +82,7 @@ struct Dictation {
     /// Set once the recording is over.
     job: Option<u64>,
     typing: Typing,
+    style: Style,
     typed: Typed,
 }
 
@@ -124,8 +126,10 @@ pub struct Yono {
     pub shortcut_refused: Option<String>,
     pub devices: Vec<AudioInputDevice>,
     pub login: LoginItemStatus,
-    /// The settings menu that is open, by key.
-    pub menu: Option<&'static str>,
+    /// The menu in the window that is open, by key.
+    pub menu: Option<String>,
+    /// The apps that are open, by bundle identifier and name.
+    pub open_apps: Vec<(String, String)>,
     /// The entry whose Copy button was just pressed, and when.
     pub copied: Option<(u64, f64)>,
     /// Unix seconds, for ages in History.
@@ -144,6 +148,12 @@ pub struct Yono {
     escape_id: Option<ShortcutId>,
     next_permission_check: f64,
     next_age_check: f64,
+}
+
+/// The app that a dictation goes to.
+fn front_app() -> Option<String> {
+    // `YONO_FAKE_APP`: its bundle identifier, for check.sh.
+    if rune::is_headless() { std::env::var("YONO_FAKE_APP").ok() } else { macos::front_app() }
 }
 
 /// Says so when a text couldn't go where it should.
@@ -184,6 +194,7 @@ impl Yono {
             devices: Vec::new(),
             login: LoginItemStatus::Disabled,
             menu: None,
+            open_apps: Vec::new(),
             copied: None,
             now,
             services: None,
@@ -237,8 +248,10 @@ impl Yono {
         self.listening = false;
         let take = self.takes;
         // Without access, all the text waits on the clipboard at the end instead.
-        let typing = if self.permissions.paste { self.settings.typing } else { Typing::AtEnd };
-        self.dictations.push(Dictation { take, job: None, typing, typed: Typed::default() });
+        let app = front_app().unwrap_or_default();
+        let rule = self.settings.rule(&app).cloned().unwrap_or_default();
+        let typing = if self.permissions.paste { rule.typing.unwrap_or(self.settings.typing) } else { Typing::AtEnd };
+        self.dictations.push(Dictation { take, job: None, typing, style: rule.style, typed: Typed::new(rule.style) });
         let request = Request { languages: self.settings.spoken(), typing, words: self.settings.words.clone(), screen: self.read_screen() };
         let (progress, reply, opened) = (services.handle.clone(), services.handle.clone(), services.handle.clone());
         let ear = services.engine.listen(
@@ -300,7 +313,7 @@ impl Yono {
         let typed = &mut self.dictations[i].typed;
         let edit = if progress.finished { typed.sentence(&text) } else { typed.words(&text) };
         if edit != Edit::default() {
-            let piece = self.piece(take, edit, &progress.language);
+            let piece = self.piece(take, edit, &progress.language, self.dictations[i].style);
             self.type_out(piece);
         }
     }
@@ -319,7 +332,7 @@ impl Yono {
             Err(message) => (Edit::default(), String::new(), Some(message)),
         };
         let scratched = dictation.typed.scratched;
-        let said = Said { take, language, text: dictation.typed.into_text(), edit, typed };
+        let said = Said { take, language, text: dictation.typed.into_text(), style: dictation.style, edit, typed };
         let said = (scratched || said.edit != Edit::default() || !said.text.trim().is_empty()).then_some(said);
         match dictation.job {
             Some(job) => self.feed(Input::Heard { job, said }, tx),
@@ -346,8 +359,10 @@ impl Yono {
     }
 
     fn insert(&mut self, said: Said) {
-        let mut piece = self.piece(said.take, said.edit, &said.language);
-        piece.last = Some(Last { text: said.text.clone(), space: self.settings.trailing_space });
+        let mut piece = self.piece(said.take, said.edit, &said.language, said.style);
+        let written = said.style.write(&said.text);
+        let unstopped = said.style == Style::Open && written != said.text;
+        piece.last = Some(Last { text: written.clone(), space: self.settings.trailing_space, unstopped });
         if said.typed { self.type_out(piece) } else { self.paste(piece) }
         // All of it may have been scratched.
         if said.text.trim().is_empty() {
@@ -359,16 +374,16 @@ impl Yono {
         self.now = store::now();
         if self.settings.keep_days != Some(0) {
             let id = self.history.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-            self.history.insert(0, Entry { id, at: self.now, text: said.text });
+            self.history.insert(0, Entry { id, at: self.now, text: written });
         }
         store::prune(&mut self.history, self.settings.keep_days, self.now);
         self.save_history();
     }
 
     /// `edit`, with what the paster needs to know about it.
-    fn piece(&mut self, take: u64, edit: Edit, language: &str) -> Piece {
+    fn piece(&mut self, take: u64, edit: Edit, language: &str, style: Style) -> Piece {
         let earlier = (0..edit.scratch)
-            .map(|_| self.written.split_off(text::last_sentence(&self.written)).trim().to_owned())
+            .map(|_| style.write(self.written.split_off(text::last_sentence(&self.written)).trim()))
             .filter(|s| !s.is_empty())
             .collect();
         let first = edit.text.split_whitespace().next().unwrap_or_default();
@@ -398,8 +413,8 @@ impl Yono {
 
     pub fn paste_last(&mut self) {
         if let Some(text) = self.history.first().map(|e| e.text.clone()) {
-            let mut piece = self.piece(0, Edit { text: text.clone(), first: true, ..Edit::default() }, "");
-            piece.last = Some(Last { text, space: self.settings.trailing_space });
+            let mut piece = self.piece(0, Edit { text: text.clone(), first: true, ..Edit::default() }, "", Style::Usual);
+            piece.last = Some(Last { text, space: self.settings.trailing_space, unstopped: false });
             self.paste(piece);
         }
     }
@@ -716,6 +731,32 @@ impl Yono {
         });
         self.new_from = TextEdit::new("");
         self.new_to = TextEdit::new("");
+    }
+
+    // Apps
+
+    /// The menu to add one from is about to open.
+    pub fn load_apps(&mut self) {
+        if !rune::is_headless() {
+            self.open_apps = macos::open_apps();
+        }
+    }
+
+    pub fn add_app(&mut self, id: &str) {
+        let Some((id, name)) = self.open_apps.iter().find(|(i, _)| i == id).cloned() else { return };
+        self.change(|s| {
+            s.apps.retain(|a| a.id != id);
+            // What most people add one for.
+            s.apps.insert(0, AppRule { id, name, style: Style::Open, typing: None });
+        });
+    }
+
+    pub fn change_app(&mut self, id: &str, f: impl FnOnce(&mut AppRule)) {
+        self.change(|s| {
+            if let Some(app) = s.apps.iter_mut().find(|a| a.id == id) {
+                f(app);
+            }
+        });
     }
 
     // History

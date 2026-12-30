@@ -1,4 +1,4 @@
-//! The window: History, Languages, My Words, Replacements and Settings.
+//! The window: History, Languages, My Words, Replacements, Apps and Settings.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -18,10 +18,20 @@ use crate::large;
 use crate::packs::{self, Pack};
 use crate::pill::VOICE;
 use crate::store::{AUTOMATIC, Entry, Settings, Store, Typing};
+use crate::text::Style;
 
 const DEFAULT_MICROPHONE: &str = "default";
 const KEEP: [(&str, &str, Option<u64>); 4] =
     [("0", "Nothing", Some(0)), ("7", "7 days", Some(7)), ("30", "30 days", Some(30)), ("all", "Everything", None)];
+
+/// The key of the menu to add an app from.
+pub const ADD_APP: &str = "add-app";
+const AS_IN_SETTINGS: &str = "settings";
+const STYLES: [(&str, Style, &str, &str); 3] = [
+    ("usual", Style::Usual, "As usual", "Like everywhere else."),
+    ("open", Style::Open, "No full stop at the end", "\u{201c}Sounds good. See you\u{201d}"),
+    ("plain", Style::Plain, "Small letters only", "No punctuation either: \u{201c}sounds good see you\u{201d}"),
+];
 
 const TYPING: [(&str, &str, &str); 4] = [
     ("end", "When I finish", "All at once, when you stop. The most accurate."),
@@ -59,6 +69,11 @@ static WORDS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2.5 11.5L5.75 3.5L9 11.5M3.6 8.8H7.9M11 5H13.5M11 8.25H13.5M11 11.5H13.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+static APPS: Icon = Icon {
+    name: "yono-apps",
+    view: 16.0,
+    body: r#"<path d="M3 4.4A1.4 1.4 0 0 1 4.4 3H11.6A1.4 1.4 0 0 1 13 4.4V11.6A1.4 1.4 0 0 1 11.6 13H4.4A1.4 1.4 0 0 1 3 11.6ZM3 6.25H13" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
 static SLIDERS: Icon = Icon {
     name: "yono-sliders",
     view: 16.0,
@@ -71,22 +86,22 @@ static TRASH: Icon = Icon {
 };
 
 fn kit(dark: bool) -> Kit {
-    // From the app icon: its night blue outline, its white cloud and its sky.
+    let grey = |light: f32| oklch(light, 0.0, 0.0);
+    let voice = oklch(VOICE.0, VOICE.1, VOICE.2);
     let seed = if dark {
-        PaletteSeed { bg: oklch(0.215, 0.028, 262.0), fg: oklch(0.96, 0.008, 220.0), accent: oklch(VOICE.0, VOICE.1, VOICE.2) }
+        PaletteSeed { bg: grey(0.205), fg: grey(0.955), accent: voice }
     } else {
-        // The same turquoise, deep enough to read on white.
-        PaletteSeed { bg: oklch(0.995, 0.003, 200.0), fg: oklch(0.25, 0.03, 225.0), accent: oklch(0.59, 0.102, 200.0) }
+        // The same green, deep enough to read on white.
+        PaletteSeed { bg: grey(0.995), fg: grey(0.24), accent: oklch(0.57, 0.115, 165.0) }
     };
     let mut kit = Kit::from_palette_focus(seed, PaletteFocus::Accent);
-    // Buttons are the sky itself, with the outline's colour on it.
-    (kit.c.bg_contrast, kit.c.text_contrast) = (oklch(VOICE.0, VOICE.1, VOICE.2), oklch(0.22, 0.035, 262.0));
+    (kit.c.bg_contrast, kit.c.text_contrast) = if dark { (voice, grey(0.2)) } else { (seed.accent, grey(1.0)) };
     kit.ty.small = kit.ty.small.lh(16.0); // Hints run over two lines.
-    kit.c.bg_deep = if dark { oklch(0.18, 0.028, 262.0) } else { oklch(0.955, 0.024, 200.0) };
+    kit.c.bg_deep = grey(if dark { 0.175 } else { 0.965 });
     if !dark {
-        kit.c.layer_01 = oklch(0.978, 0.01, 200.0);
+        kit.c.layer_01 = grey(0.982);
         // The palette gives a switch a knob in the text colour, which reads as a hole on white.
-        kit.c.knob = oklch(1.0, 0.0, 0.0);
+        kit.c.knob = grey(1.0);
         kit.c.knob_on = kit.c.knob;
     }
     kit
@@ -100,6 +115,7 @@ pub fn view(s: &Yono, cx: &mut Cx<Yono>) -> El {
         Page::Languages => ("Languages", None, languages(s, &k)),
         Page::Words => ("My Words", None, words(s, &k)),
         Page::Replacements => ("Replacements", None, replacements(s, &k)),
+        Page::Apps => ("Apps", None, apps(s, &k, &mut layer)),
         Page::Settings => ("Settings", None, settings(s, &k, &mut layer)),
     };
     let header = row()
@@ -150,6 +166,7 @@ fn sidebar(s: &Yono, k: &Kit) -> El {
         .child(item(Page::Languages, "nav-languages", "Languages", &GLOBE))
         .child(item(Page::Words, "nav-words", "My Words", &WORDS))
         .child(item(Page::Replacements, "nav-replacements", "Replacements", &SWAP))
+        .child(item(Page::Apps, "nav-apps", "Apps", &APPS))
         .child(item(Page::Settings, "nav-settings", "Settings", &SLIDERS))
         .child(el().grow(1.0))
         .child(
@@ -593,6 +610,68 @@ fn replacements(s: &Yono, k: &Kit) -> El {
     )
 }
 
+// Apps
+
+fn apps(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
+    let rules = &s.settings.apps;
+    let others: Vec<_> = s.open_apps.iter().filter(|(id, _)| s.settings.rule(id).is_none()).map(|(id, name)| SelectOption::new(id.clone(), name.clone())).collect();
+    let add = Select::options(ADD_APP, others)
+        .label("Add an app")
+        .placeholder("Choose an app")
+        .appearance(SelectAppearance::Field)
+        .width(200.0)
+        .open(s.menu.as_deref() == Some(ADD_APP))
+        .on_toggle(|s: &mut Yono| {
+            s.menu = if s.menu.as_deref() == Some(ADD_APP) { None } else { Some(ADD_APP.into()) };
+            s.load_apps();
+        })
+        .on_close(|s: &mut Yono| s.menu = None)
+        .on_choose(|s: &mut Yono, id: &str, _: &mut Tx| {
+            s.add_app(id);
+            s.menu = None;
+        })
+        .build(k, layer);
+    let add = line(k, "Add an app", Some("Open it first if it isn't in the list."), add);
+    let mut cards = Vec::new();
+    for rule in rules {
+        let (id, name) = (rule.id.clone(), &rule.name);
+        let removed = id.clone();
+        let title = row().key(format!("app-{id}")).w_full().h(44.0).gap(12.0).center_y().child(text(name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0)).child(
+            IconButton::new(&TRASH)
+                .variant(IconButtonVariant::GhostDanger)
+                .label(format!("Delete {name}"))
+                .on_press(move |s: &mut Yono| s.change(|s| s.apps.retain(|a| a.id != removed)))
+                .build(k),
+        );
+        let (style, _, _, style_hint) = STYLES.iter().find(|(_, style, ..)| *style == rule.style).copied().unwrap_or(STYLES[0]);
+        let styles = STYLES.iter().map(|&(id, _, name, _)| SelectOption::new(id, name)).collect();
+        let of = id.clone();
+        let style = menu(s, k, layer, format!("style-{id}"), &format!("Writing in {name}"), styles, style, move |s, chosen| {
+            if let Some((_, style, ..)) = STYLES.iter().find(|(id, ..)| *id == chosen) {
+                s.change_app(&of, |a| a.style = *style);
+            }
+        });
+        let typing = rule.typing.and_then(|t| TYPING.iter().find(|(id, ..)| typing_of(id) == t)).map_or(AS_IN_SETTINGS, |(id, ..)| id);
+        let typings = std::iter::once((AS_IN_SETTINGS, "As in Settings")).chain(TYPING.iter().map(|&(id, name, _)| (id, name)));
+        let of = id.clone();
+        let typing = menu(s, k, layer, format!("typing-{id}"), &format!("Text appears in {name}"), typings.map(|(id, name)| SelectOption::new(id, name)).collect(), typing, move |s, chosen| {
+            let typing = (chosen != AS_IN_SETTINGS).then(|| typing_of(chosen));
+            s.change_app(&of, |a| a.typing = typing);
+        });
+        cards.push(card(k, [title, line(k, "Writing", Some(style_hint), style), line(k, "Text appears", None, typing)]).key(format!("rule-{id}")));
+    }
+    page("apps", k,
+        col()
+            .w_full()
+            .px(28.0)
+            .pb(24.0)
+            .gap(16.0)
+            .child(text("Write differently in some apps, like without a full stop in a chat.").font(k.ty.body).color(k.c.text_muted).wrap())
+            .child(card(k, [add]))
+            .children(cards),
+    )
+}
+
 // Settings
 
 fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -730,19 +809,22 @@ fn menu(
     s: &Yono,
     k: &Kit,
     layer: &mut Vec<El>,
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     options: Vec<SelectOption>,
     current: &str,
-    choose: fn(&mut Yono, &str),
+    choose: impl Fn(&mut Yono, &str) + Clone + 'static,
 ) -> El {
+    let key: String = key.into();
+    let open = s.menu.as_ref() == Some(&key);
+    let toggled = key.clone();
     Select::options(key, options)
         .label(label)
         .appearance(SelectAppearance::Field)
         .width(200.0)
         .current(Some(current))
-        .open(s.menu == Some(key))
-        .on_toggle(move |s: &mut Yono| s.menu = if s.menu == Some(key) { None } else { Some(key) })
+        .open(open)
+        .on_toggle(move |s: &mut Yono| s.menu = if s.menu.as_ref() == Some(&toggled) { None } else { Some(toggled.clone()) })
         .on_close(|s: &mut Yono| s.menu = None)
         .on_choose(move |s: &mut Yono, id: &str, _: &mut Tx| {
             choose(s, id);

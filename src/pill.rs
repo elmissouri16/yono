@@ -23,8 +23,8 @@ const TICK: f64 = 1.0 / 30.0;
 const NOTICE: f64 = 3.0;
 const EXIT: Duration = Duration::from_millis(220);
 
-/// The one bright colour in Yono, the sky of the app icon: your voice.
-pub const VOICE: (f32, f32, f32) = (0.82, 0.137, 195.0);
+/// The one bright colour in Yono, the eyes of the cloud in its icon: your voice.
+pub const VOICE: (f32, f32, f32) = (0.8, 0.13, 168.0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
@@ -157,8 +157,8 @@ fn voice() -> Color {
 }
 
 pub fn view(p: &Pill, _: &mut Cx<Pill>) -> El {
-    let ink = oklch(0.97, 0.006, 220.0);
-    let quiet = oklch(0.74, 0.02, 250.0);
+    let ink = oklch(0.97, 0.0, 0.0);
+    let quiet = oklch(0.74, 0.0, 0.0);
     let bars = |color: Color| {
         p.bars.iter().enumerate().fold(row().key("bars").h(BAR_HEIGHT).gap(3.0).center_y(), |r, (i, h)| {
             r.child(
@@ -188,8 +188,8 @@ pub fn view(p: &Pill, _: &mut Cx<Pill>) -> El {
         .py(6.0)
         .center()
         .radius(15.0)
-        .fill(oklch(0.205, 0.03, 262.0))
-        .border(1.0, oklch(0.36, 0.035, 255.0))
+        .fill(oklch(0.2, 0.0, 0.0))
+        .border(1.0, oklch(0.36, 0.0, 0.0))
         .shadow(3.0, 10.0, oklcha(0.0, 0.0, 0.0, 0.32))
         .motion(motion::SNAPPY)
         .transition(Transition::scale(0.86))

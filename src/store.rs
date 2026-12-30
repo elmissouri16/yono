@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::packs::{self, Folder};
-use crate::text::Replacement;
+use crate::text::{Replacement, Style};
 
 /// `Settings::language` when Yono tells the language by itself.
 pub const AUTOMATIC: &str = "auto";
@@ -46,6 +46,8 @@ pub struct Settings {
     /// Also listen for the names in the window in front.
     pub screen_names: bool,
     pub replacements: Vec<Replacement>,
+    /// Where to write differently, newest first.
+    pub apps: Vec<AppRule>,
 }
 
 impl Default for Settings {
@@ -67,8 +69,21 @@ impl Default for Settings {
             words: Vec::new(),
             screen_names: true,
             replacements: Vec::new(),
+            apps: Vec::new(),
         }
     }
+}
+
+/// How to write in one app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppRule {
+    /// Its bundle identifier.
+    pub id: String,
+    pub name: String,
+    pub style: Style,
+    /// None: as in Settings.
+    pub typing: Option<Typing>,
 }
 
 /// When text goes into the app.
@@ -87,6 +102,10 @@ impl Settings {
     /// What the engine may write in: the chosen language, or all of the user's.
     pub fn spoken(&self) -> Vec<String> {
         if self.language == AUTOMATIC { self.languages.clone() } else { vec![self.language.clone()] }
+    }
+
+    pub fn rule(&self, app: &str) -> Option<&AppRule> {
+        self.apps.iter().find(|a| a.id == app)
     }
 
     /// Puts right what an older version or an edited file left out: the language in use is one of

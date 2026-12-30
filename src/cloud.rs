@@ -15,8 +15,9 @@ const EYES: [f32; 2] = [15.5, 28.0];
 const EYES_Y: f32 = 28.0;
 const MOUTH: (f32, f32) = (22.0, 31.8);
 
-/// In sRGB, from the app icon.
-const SKY: [f32; 3] = [0.0, 214.0, 214.0];
+/// `pill::VOICE`, in sRGB as the others.
+const VOICE: [f32; 3] = [88.0, 216.0, 174.0];
+/// From the app icon.
 const WHITE: [f32; 3] = [255.0; 3];
 const INK: [f32; 3] = [22.0, 26.0, 40.0];
 
@@ -28,7 +29,7 @@ pub fn icon(listening: bool) -> TrayIcon {
 
 fn pixels(listening: bool) -> Vec<u8> {
     let middle = SIZE as f32 / 2.0;
-    // Smaller, to leave some sky around it.
+    // Smaller, to leave some green around it.
     let scale = if listening { 0.84 } else { 1.0 };
     let covered = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
     let mut pixels = vec![0u8; SIZE * SIZE * 4];
@@ -37,7 +38,7 @@ fn pixels(listening: bool) -> Vec<u8> {
         let (cloud, line) = distances(x / scale + middle, y / scale + middle, listening);
         let line = covered(line);
         if listening {
-            let mut color = SKY;
+            let mut color = VOICE;
             for (paint, amount) in [(WHITE, covered(cloud)), (INK, line)] {
                 for (value, paint) in color.iter_mut().zip(paint) {
                     *value += (paint - *value) * amount;
@@ -83,10 +84,10 @@ mod tests {
     fn the_cloud_has_a_face_and_a_badge_while_listening() {
         let at = |pixels: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * SIZE + x) * 4..][..4]).unwrap();
         let (resting, listening) = (pixels(false), pixels(true));
-        // An eye, the cheek beside it, and the sky.
+        // An eye, the cheek beside it, and the badge.
         assert_eq!([at(&resting, 15, 27)[3], at(&resting, 9, 28)[3], at(&resting, 1, 1)[3]], [255, 0, 0]);
         assert_eq!(at(&listening, 11, 27), [255; 4]);
-        assert_eq!(at(&listening, 22, 1), [0, 214, 214, 255]);
+        assert_eq!(at(&listening, 22, 1), [88, 216, 174, 255]);
         assert_eq!(at(&listening, 0, 0)[3], 0);
     }
 }

@@ -280,6 +280,14 @@ const SCENES: &[Scene<Yono>] = &[
         sample(s);
         s.page = Page::Replacements;
     }),
+    ("apps", rules),
+    ("apps-none", |s| s.page = Page::Apps),
+    ("apps-menu", |s| {
+        rules(s);
+        let open = ["Calendar", "Google Chrome", "Mail", "Messages", "Notes", "Slack", "Terminal", "Xcode"];
+        s.open_apps = open.map(|name| (name.to_owned(), name.to_owned())).to_vec();
+        s.menu = Some(ui::ADD_APP.into());
+    }),
     ("languages", |s| {
         s.page = Page::Languages;
         s.settings.languages = ["en", "ru", "fr"].map(str::to_owned).to_vec();
@@ -307,7 +315,7 @@ const SCENES: &[Scene<Yono>] = &[
     ("settings-menu", |s| {
         s.page = Page::Settings;
         s.settings.typing = store::Typing::Instant;
-        s.menu = Some("typing");
+        s.menu = Some("typing".into());
     }),
 ];
 
@@ -317,6 +325,12 @@ const PILL_SCENES: &[Scene<Pill>] = &[
     ("transcribing", |p| p.pose(Mode::Transcribing)),
     ("notice", |p| p.pose(Mode::Notice("Copied. Press ⌘V to paste it.".into()))),
 ];
+
+fn rules(s: &mut Yono) {
+    s.page = Page::Apps;
+    let rule = |name: &str, style, typing| store::AppRule { id: name.into(), name: name.into(), style, typing };
+    s.settings.apps = vec![rule("Slack", text::Style::Open, None), rule("Terminal", text::Style::Plain, Some(store::Typing::AtEnd))];
+}
 
 fn sample(s: &mut Yono) {
     let said = [

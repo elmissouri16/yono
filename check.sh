@@ -31,6 +31,10 @@ YONO_FAKE_SCREEN=$sees run screen $PWD/tests/fixtures/names.wav $said &
 YONO_FAKE_SCREEN=$sees run screen-off $PWD/tests/fixtures/names.wav $said '{"screen_names":false}' &
 run scratch $PWD/tests/fixtures/scratch.wav "[{\"t\":0.3,$tap},{\"t\":2.5,$tap},{\"t\":2.7,$got,\"wait_s\":10}]" &
 run scratch-typed $PWD/tests/fixtures/scratch.wav "[{\"t\":0.3,$tap},{\"t\":2.5,$tap},{\"t\":2.7,$got,\"wait_s\":10}]" '{"typing":"instant"}' &
+app='"apps":[{"id":"chat","name":"Chat","style":"open"},{"id":"shell","name":"Shell","style":"plain","typing":"at_end"}]'
+YONO_FAKE_APP=chat run app-chat $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
+YONO_FAKE_APP=shell run app-shell $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
+YONO_FAKE_APP=other run app-other $PWD/tests/fixtures/short.wav "[{\"t\":0.3,$tap},{\"t\":2,$tap},{\"t\":2.2,$got,\"wait_s\":10}]" "{\"typing\":\"instant\",$app}" &
 if [[ $1 == --network ]]; then
   run download $PWD/tests/fixtures/french.wav "[{\"t\":0.3,\"type\":\"click\",\"key\":\"nav-languages\"},{\"t\":0.6,\"type\":\"click\",\"key\":\"find-language\"},{\"t\":0.8,\"type\":\"type\",\"text\":\"fren\"},{\"t\":1.2,\"type\":\"click\",\"key\":\"add-fr\"},{\"t\":1.4,\"type\":\"wait\",\"key\":\"language-fr\",\"wait_s\":60},{\"t\":1.6,$tap},{\"t\":2.4,$tap},{\"t\":2.6,\"type\":\"click\",\"key\":\"nav-history\"},{\"t\":2.8,$got,\"wait_s\":20}]" &
 fi
@@ -65,6 +69,9 @@ check "names on screen are heard" 'grep -q "Coolify and Umbrel" $dir/screen/hist
 check "and not with the switch off" 'grep -q "We deploy" $dir/screen-off/history.json && ! grep -q Coolify $dir/screen-off/history.json'
 check "scratch that deletes a sentence" 'grep -q "\"text\": \"Let.s meet on Monday" $dir/scratch/history.json'
 check "and one that was typed already" 'grep -q "\"text\": \"Let.s meet on Monday" $dir/scratch-typed/history.json'
+check "a chat gets no full stop at the end" 'grep -q "Thursday afternoon? I.*before lunch\"" $dir/app-chat/history.json'
+check "and another app small letters only" 'grep -q "\"hey can you move .*thursday afternoon i.*before lunch\"" $dir/app-shell/history.json'
+check "and the others their usual text" 'grep -q "before lunch\.\"" $dir/app-other/history.json'
 [[ $1 == --network ]] && check "a downloaded language works" 'grep -qi "réunion" $dir/download/history.json && grep -q "\"auto\"" $dir/download/settings.json'
 if [[ $1 == --large ]]; then
   check "the large model is downloaded and writes" 'grep -q "\"accurate\": true" $dir/large/settings.json && grep -q "Coolify and Umbroll" $dir/large/history.json'

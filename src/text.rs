@@ -9,6 +9,45 @@ pub struct Replacement {
     pub to: String,
 }
 
+/// How a dictation is written in one app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    #[default]
+    Usual,
+    /// No full stop at the very end, as in a chat.
+    Open,
+    /// Small letters and no punctuation.
+    Plain,
+}
+
+impl Style {
+    /// `text` as it is written in this style. All of the dictation, never a part.
+    pub fn write(self, text: &str) -> String {
+        match self {
+            Self::Usual => text.to_owned(),
+            Self::Open => {
+                let last = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+                // Not the one of "p.m.", or of three.
+                let stop = last.ends_with('.') && last.matches('.').count() == 1;
+                text[..text.len() - usize::from(stop)].to_owned()
+            }
+            Self::Plain => {
+                let mut out = String::with_capacity(text.len());
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    // "3.5", "10:30" and "example.com" keep theirs.
+                    let inside = out.ends_with(char::is_alphanumeric) && chars.peek().is_some_and(|c| c.is_alphanumeric());
+                    if inside || !(MARKS.contains(&c) || "…。，？！、".contains(c)) {
+                        out.extend(c.to_lowercase());
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
 /// Joins words the way the model marks them: `join` words (and line breaks) take no space before.
 pub fn join<'a>(words: impl IntoIterator<Item = (&'a str, bool)>) -> String {
     let mut out = String::new();
@@ -94,6 +133,8 @@ pub struct Fit {
     goes_on: bool,
     /// A space or a mark follows already.
     followed: bool,
+    /// The sentence before it is finished, but its full stop was left out.
+    unstopped: bool,
 }
 
 impl Fit {
@@ -108,12 +149,21 @@ impl Fit {
             small: so_far.ends_with(|c: char| c.is_alphanumeric() || ",;(–—".contains(c)),
             goes_on: next.trim_start().starts_with(|c: char| c.is_lowercase() || ",;:.)".contains(c)),
             followed: next.starts_with(|c: char| c.is_whitespace() || ",;:.!?)".contains(c)),
+            unstopped: false,
         }
+    }
+
+    /// Goes on right after a sentence without its full stop: "See you" becomes "See you. Bye".
+    pub fn stopping(self) -> Self {
+        Self { unstopped: true, space: false, small: false, ..self }
     }
 
     /// `may`: the first word has its capital only from its place.
     pub fn first(self, text: &str, may: bool) -> String {
-        let mut out = String::with_capacity(text.len() + 1);
+        let mut out = String::with_capacity(text.len() + 2);
+        if self.unstopped && text.starts_with(char::is_alphanumeric) {
+            out.push_str(". ");
+        }
         if self.space && text.starts_with(char::is_alphanumeric) {
             out.push(' ');
         }
@@ -127,7 +177,7 @@ impl Fit {
 
     /// The same for a correction of the first word: the space is there already.
     pub fn again(self, text: &str, may: bool) -> String {
-        Self { space: false, ..self }.first(text, may)
+        Self { space: false, unstopped: false, ..self }.first(text, may)
     }
 
     /// Whether the full stop at the end of `text` has to go.
@@ -154,7 +204,9 @@ pub fn erase_to(before: &str, sentence: &str) -> Option<usize> {
 /// Keeps track of what one dictation has typed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Typed {
+    /// With all its punctuation. On screen it is in `style`.
     all: String,
+    style: Style,
     /// Up to here it is final and stays as it is.
     done: usize,
     /// Something was said that isn't there any more.
@@ -169,6 +221,10 @@ const FAR: usize = 30;
 const NEAR: usize = 12;
 
 impl Typed {
+    pub fn new(style: Style) -> Self {
+        Self { style, ..Self::default() }
+    }
+
     /// The unfinished sentence so far, replacing the last one.
     pub fn words(&mut self, open: &str) -> Edit {
         let mut next = self.all[..self.done].to_owned();
@@ -213,7 +269,8 @@ impl Typed {
     }
 
     fn deletes(&self, next: &str) -> usize {
-        self.all[common(&self.all, next)..].chars().count()
+        let (all, next) = (self.style.write(&self.all), self.style.write(next));
+        all[common(&all, &next)..].chars().count()
     }
 
     /// `next`, but without a comma or a capital that would delete a lot.
@@ -269,19 +326,20 @@ impl Typed {
             return self.change(next);
         }
         // What is here stands between the cursor and what has to go.
-        let erase = keys(&std::mem::take(&mut self.all)).count();
+        let erase = keys(&self.style.write(&std::mem::take(&mut self.all))).count();
         Edit { erase, scratch, ..self.change(next) }
     }
 
     fn change(&mut self, next: String) -> Edit {
-        let mut same = common(&self.all, &next);
+        let (old, new) = (self.style.write(&self.all), self.style.write(&next));
+        self.all = next;
+        let mut same = common(&old, &new);
         // The first word goes as one: whether it keeps its capital depends on all of it, "Man" or "Manchester".
         let first = |s: &str| s.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(s.len());
-        if same < first(&self.all).max(first(&next)) {
+        if same < first(&old).max(first(&new)) {
             same = 0;
         }
-        let edit = Edit { erase: keys(&self.all[same..]).count(), scratch: 0, text: next[same..].to_owned(), first: same == 0 };
-        self.all = next;
+        let edit = Edit { erase: keys(&old[same..]).count(), scratch: 0, text: new[same..].to_owned(), first: same == 0 };
         if edit.erase == 0 && edit.text.is_empty() { Edit::default() } else { edit }
     }
 }
@@ -850,6 +908,35 @@ mod tests {
         assert_eq!(typed.words("Chin up, Playlist for you"), Edit::default());
         apply(&mut screen, &typed.words("Chin up, Playlist for you"));
         assert_eq!(screen, format!("{last} Chin up, Playlist for you"));
+    }
+
+    #[test]
+    fn every_style_is_typed_and_scratched_alike() {
+        let said = ["Hello there", "Hello there. See you at 3.5 or 5 p.m", "Hello there. See you at 3.5 or 5 p.m., Anna"];
+        for (style, meant, left) in [
+            (Style::Usual, "Hello there. See you at 3.5 or 5 p.m., Anna.", "Hello there."),
+            (Style::Open, "Hello there. See you at 3.5 or 5 p.m., Anna", "Hello there"),
+            (Style::Plain, "hello there see you at 3.5 or 5 p.m anna", "hello there"),
+        ] {
+            let (mut typed, mut screen) = (Typed::new(style), String::new());
+            for open in said {
+                apply(&mut screen, &typed.words(open));
+            }
+            apply(&mut screen, &typed.sentence("Hello there."));
+            apply(&mut screen, &typed.sentence("See you at 3.5 or 5 p.m., Anna."));
+            assert_eq!(screen, meant);
+            assert_eq!(style.write(&typed.clone().into_text()), meant);
+            apply(&mut screen, &typed.finish(&commands("Scratch that.")));
+            assert_eq!(screen, left);
+        }
+        // Another sentence costs no key press: the full stop was only waiting.
+        let mut typed = Typed::new(Style::Open);
+        typed.sentence("One.");
+        assert_eq!(typed.sentence("Two."), Edit { erase: 0, scratch: 0, text: ". Two".into(), first: false });
+        for (text, open) in [("At 5 p.m.", "At 5 p.m."), ("Well...", "Well..."), ("Really?", "Really?"), ("Yes.\n", "Yes.\n"), ("", "")] {
+            assert_eq!(Style::Open.write(text), open);
+        }
+        assert_eq!(Style::Plain.write("Git, Status!\n\nIt\u{2019}s 10:30."), "git status\n\nit\u{2019}s 10:30");
     }
 
     #[test]
