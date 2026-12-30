@@ -1,6 +1,6 @@
 [package]
 name = "yono"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 description = "Local voice dictation: hold a key, speak, and the text lands at your cursor."
 
