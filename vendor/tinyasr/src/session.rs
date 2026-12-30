@@ -202,10 +202,11 @@ impl<'m> Session<'m> {
             self.frame(&rest);
         }
         self.finished = true;
-        if !self.skip_stream {
-            self.stream.finish();
+        // Yono's change: the stream's last words are not asked for, as only the re-decode's are used from here on, and it
+        // isn't run again on audio it has just decoded.
+        if self.full_dirty || self.full_at < self.pos {
+            self.redecode(true);
         }
-        self.redecode(true);
         self.close_last();
         self.commit(true);
         self.stoks.clear();
@@ -448,11 +449,15 @@ impl<'m> Session<'m> {
         // a sentence end that the next sentence has already followed, once the re-decode heard SURE of audio after it
         // and the one before wrote it there too (one over a short stretch can end a sentence at a pause that more
         // audio shows to go on; the open text is on screen either way)
-        if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
-            let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
-                return;
-            }
+        // Yono's change: the last sentence end that passes both, not the last one if it does. Many short sentences in a row
+        // stayed open, and the cut at CAP was skipped.
+        let sure = |j: usize| {
+            let w = &ws[j];
+            is_end(&w.w, &self.m.asr.langs[self.lang])
+                && self.full_at as f64 / SR as f64 - w.te >= SURE
+                && self.prev_ends.iter().any(|(te, end)| (te - w.te).abs() < 0.12 && *end == norm(&w.w))
+        };
+        if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| sure(j)) {
             let cut = at(j);
             self.freeze(j + 1, cut, SR);
             return;
@@ -504,7 +509,8 @@ impl<'m> Session<'m> {
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
         }
-        let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
+        // Yono's change: always 10 s, not 30: the end of the turn decides, and the user is waiting.
+        let eou_win = 10 * SR;
         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
         let mut turn = self.audio(from, self.pos).to_vec();
         turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);

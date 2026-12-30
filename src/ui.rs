@@ -21,16 +21,18 @@ const DEFAULT_MICROPHONE: &str = "default";
 const KEEP: [(&str, &str, Option<u64>); 4] =
     [("0", "Nothing", Some(0)), ("7", "7 days", Some(7)), ("30", "30 days", Some(30)), ("all", "Everything", None)];
 
-const TYPING: [(&str, &str, &str); 3] = [
+const TYPING: [(&str, &str, &str); 4] = [
     ("end", "When I finish", "All at once, when you stop. The most accurate."),
     ("sentence", "Sentence by sentence", "Each one as soon as you finish it."),
     ("word", "Word by word", "While you speak. Yono corrects words as it goes, so leave the cursor where it is."),
+    ("instant", "Instantly", "The moment you say it. Some words change while you speak, so leave the cursor where it is."),
 ];
 
 fn typing_of(id: &str) -> Typing {
     match id {
         "sentence" => Typing::BySentence,
         "word" => Typing::ByWord,
+        "instant" => Typing::Instant,
         _ => Typing::AtEnd,
     }
 }
@@ -476,6 +478,19 @@ fn words(s: &Yono, k: &Kit) -> El {
                     .build(k),
             )
     });
+    let on = s.settings.screen_names;
+    let screen = line(
+        k,
+        "Names on screen",
+        Some("Yono also listens for names in the window you write in. What it reads stays on this Mac and is never saved."),
+        Switch::new(on)
+            .label("Names on screen")
+            .hide_label()
+            .flat()
+            .on_toggle(move |s: &mut Yono| s.change(|s| s.screen_names = !on))
+            .build(k)
+            .key("screen-names"),
+    );
     let hint = if full {
         format!("That's {MOST_WORDS}, the most Yono can listen for. Delete one to add another.")
     } else {
@@ -488,7 +503,8 @@ fn words(s: &Yono, k: &Kit) -> El {
             .pb(24.0)
             .gap(16.0)
             .child(text(hint).font(k.ty.body).color(k.c.text_muted).wrap())
-            .child(card(k, std::iter::once(add).chain(rows)).key("my-words")),
+            .child(card(k, std::iter::once(add).chain(rows)).key("my-words"))
+            .child(card(k, [screen])),
     )
 }
 
@@ -612,24 +628,7 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         _ => "Yono waits in the menu bar.",
     };
 
-    let line = |title: &str, hint: Option<&str>, control: El| {
-        row()
-            .w_full()
-            .min_h(56.0)
-            .py(8.0)
-            .gap(24.0)
-            .center_y()
-            .justify_between()
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(2.0)
-                    .min_w(0.0)
-                    .child(text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
-                    .children(hint.map(|h| text(h.to_owned()).font(k.ty.small).color(k.c.text_muted).wrap())),
-            )
-            .child(control)
-    };
+    let line = |title: &str, hint: Option<&str>, control: El| line(k, title, hint, control);
     let dictation = [
         line("Shortcut", Some("Hold while you speak, or tap to start and stop."), shortcut),
         line("Microphone", None, microphone),
@@ -637,11 +636,16 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         line("Sounds", Some("When Yono starts and stops listening."), switch("sounds", "Sounds", |s| &mut s.sounds)),
     ];
     let writing = [
-        line("Leave out \u{201c}um\u{201d} and \u{201c}uh\u{201d}", None, switch("fillers", "Leave out um and uh", |s| &mut s.drop_fillers)),
+        line("Leave out \u{201c}um\u{201d} and \u{201c}uh\u{201d}", Some("And words said twice by accident, like \u{201c}the the\u{201d}."), switch("fillers", "Leave out um and uh", |s| &mut s.drop_fillers)),
         line(
-            "Spoken line breaks",
-            Some("Say \u{201c}new line\u{201d} or \u{201c}new paragraph\u{201d}, with a short pause before and after."),
-            switch("line-breaks", "Spoken line breaks", |s| &mut s.line_breaks),
+            "Spoken commands",
+            Some("\u{201c}New line\u{201d}, \u{201c}new paragraph\u{201d}, and \u{201c}scratch that\u{201d} to delete the last sentence. Pause before and after."),
+            switch("line-breaks", "Spoken commands", |s| &mut s.line_breaks),
+        ),
+        line(
+            "Fit into the sentence",
+            Some("In the middle of one, no capital letter at the start and no full stop at the end."),
+            switch("fit", "Fit into the sentence", |s| &mut s.fit),
         ),
         line("End with a space", Some("Ready for the next sentence."), switch("trailing-space", "End with a space", |s| &mut s.trailing_space)),
     ];
@@ -660,6 +664,26 @@ fn settings(s: &Yono, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(group("Yono", general.into()));
     let footer = text(concat!("Yono ", env!("CARGO_PKG_VERSION"), ". Speech is turned into text on this Mac and never leaves it."));
     page("settings", k, list.child(footer.font(k.ty.small).color(k.c.text_muted).wrap()))
+}
+
+/// A setting: what it is on the left, and its control on the right.
+fn line(k: &Kit, title: &str, hint: Option<&str>, control: El) -> El {
+    row()
+        .w_full()
+        .min_h(56.0)
+        .py(8.0)
+        .gap(24.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .min_w(0.0)
+                .child(text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
+                .children(hint.map(|h| text(h.to_owned()).font(k.ty.small).color(k.c.text_muted).wrap())),
+        )
+        .child(control)
 }
 
 #[allow(clippy::too_many_arguments)]

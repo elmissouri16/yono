@@ -231,6 +231,12 @@ impl Models {
         self.asr.langs.iter().map(|l| l.code.as_str()).collect()
     }
 
+    /// Yono's addition: rare words and names in `sources` (text, weight), best first, to choose from before
+    /// [`Session::set_context_phrases`] and [`Transcription::set_context_phrases`].
+    pub fn context_phrases(&self, lang: &str, sources: &[(&str, f32)], most: usize) -> Vec<String> {
+        self.one_lang(lang).map_or_else(|_| Vec::new(), |k| self.asr.context_phrases(k, sources, most))
+    }
+
     /// See [`one_lang`].
     fn one_lang(&self, lang: &str) -> Result<usize, String> {
         one_lang(&self.langs(), lang)

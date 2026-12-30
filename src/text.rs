@@ -41,7 +41,105 @@ fn unspaced(c: char) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
     pub erase: usize,
+    /// So many sentences from before this dictation go too, once `erase` is done.
+    pub scratch: usize,
     pub text: String,
+    /// `text` is where the dictation starts.
+    pub first: bool,
+}
+
+/// Stands for a spoken "scratch that" until it is known what comes before it.
+const SCRATCH: char = '\u{8}';
+
+/// Takes out the sentence before each `SCRATCH`, and counts those that had none.
+fn scratch(text: &str) -> (String, usize) {
+    let mut parts = text.split(SCRATCH);
+    let (mut out, mut unmet) = (parts.next().unwrap_or_default().to_owned(), 0);
+    for after in parts {
+        unmet += usize::from(out.trim().is_empty());
+        out.truncate(last_sentence(&out));
+        append(&mut out, after.trim_start_matches(' '));
+    }
+    (out, unmet)
+}
+
+/// Where the last sentence of `text` starts, with the space before it.
+pub fn last_sentence(text: &str) -> usize {
+    const SHORT: [&str; 8] = ["Mr.", "Mrs.", "Ms.", "Dr.", "St.", "vs.", "e.g.", "i.e."];
+    let body = text.trim_end();
+    let starts = |(i, c): (usize, char)| match c {
+        '\n' => Some(i + 1),
+        ' ' if body[..i].ends_with(['.', '!', '?', '…']) && !SHORT.iter().any(|s| body[..i].ends_with(s)) => Some(i),
+        _ => None,
+    };
+    body.char_indices().rev().find_map(starts).unwrap_or(0)
+}
+
+/// How a dictation has to begin and end to suit the text around the cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fit {
+    /// It needs a space before it.
+    space: bool,
+    /// It is in the middle of a sentence.
+    small: bool,
+    /// The sentence goes on after it.
+    goes_on: bool,
+    /// A space or a mark follows already.
+    followed: bool,
+}
+
+impl Fit {
+    pub fn new(before: &str, after: &str) -> Self {
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        // In an empty field, `after` may be its grey hint.
+        let Some(last) = line.chars().next_back() else { return Self::default() };
+        let so_far = line.trim_end();
+        let next = after.split('\n').next().unwrap_or_default();
+        Self {
+            space: !unspaced(last) && (last.is_alphanumeric() || ".,;:!?)]…”".contains(last)),
+            small: so_far.ends_with(|c: char| c.is_alphanumeric() || ",;(–—".contains(c)),
+            goes_on: next.trim_start().starts_with(|c: char| c.is_lowercase() || ",;:.)".contains(c)),
+            followed: next.starts_with(|c: char| c.is_whitespace() || ",;:.!?)".contains(c)),
+        }
+    }
+
+    /// `may`: the first word has its capital only from its place.
+    pub fn first(self, text: &str, may: bool) -> String {
+        let mut out = String::with_capacity(text.len() + 1);
+        if self.space && text.starts_with(char::is_alphanumeric) {
+            out.push(' ');
+        }
+        let mut chars = text.chars();
+        match chars.next().filter(|_| self.small && may) {
+            Some(c) => out.extend(c.to_lowercase().chain(chars)),
+            None => out.push_str(text),
+        }
+        out
+    }
+
+    /// The same for a correction of the first word: the space is there already.
+    pub fn again(self, text: &str, may: bool) -> String {
+        Self { space: false, ..self }.first(text, may)
+    }
+
+    /// Whether the full stop at the end of `text` has to go.
+    pub fn drops_stop(self, text: &str) -> bool {
+        self.goes_on && text.ends_with('.') && !text.ends_with("..")
+    }
+
+    /// Whether a space comes after it. `wanted`: the user likes one there.
+    pub fn ends_with_space(self, wanted: bool) -> bool {
+        !self.followed && (wanted || self.goes_on)
+    }
+}
+
+/// How many characters before the cursor to delete, so that `sentence` goes. None when something else is there.
+pub fn erase_to(before: &str, sentence: &str) -> Option<usize> {
+    let sentence = sentence.trim().trim_end_matches('.');
+    let end = before.trim_end().trim_end_matches('.');
+    let start = end.char_indices().rev().nth(sentence.chars().count().checked_sub(1)?)?.0;
+    let same = end[start..].to_lowercase() == sentence.to_lowercase() && !end[..start].ends_with(char::is_alphanumeric);
+    (same && before[start..].chars().all(erasable)).then(|| before[start..].chars().count())
 }
 
 /// Keeps track of what one dictation has typed.
@@ -50,7 +148,14 @@ pub struct Typed {
     all: String,
     /// Up to here it is final and stays as it is.
     done: usize,
+    /// Something was said that isn't there any more.
+    pub scratched: bool,
+    /// The last guess that would have deleted too much to follow at once.
+    doubt: String,
 }
+
+/// Deleting more than this takes so long that the speech gets ahead: a key press takes 5 ms.
+const FAR: usize = 30;
 
 impl Typed {
     /// The unfinished sentence so far, replacing the last one.
@@ -62,7 +167,24 @@ impl Typed {
         if self.all.starts_with(&next) || !next[self.done..].chars().all(erasable) {
             return Edit::default();
         }
-        self.change(next)
+        if !self.far(&next) {
+            self.doubt.clear();
+            return self.change(next);
+        }
+        // A comma or a capital can wait until the sentence is finished.
+        let near = self.all[..self.done].to_owned() + &reword(&self.all[self.done..], &next[self.done..]);
+        if !self.far(&near) {
+            self.doubt.clear();
+            return if self.all.starts_with(&near) { Edit::default() } else { self.change(near) };
+        }
+        // Other words have to be heard twice.
+        let again = common(&self.doubt, &next) > common(&self.all, &next);
+        self.doubt = if again { String::new() } else { next.clone() };
+        if again { self.change(next) } else { Edit::default() }
+    }
+
+    fn far(&self, next: &str) -> bool {
+        self.all[common(&self.all, next)..].chars().count() > FAR
     }
 
     /// The next finished sentence, in place of its unfinished words. The start of the one after it
@@ -70,6 +192,9 @@ impl Typed {
     pub fn sentence(&mut self, sentence: &str) -> Edit {
         let mut next = self.all[..self.done].to_owned();
         append(&mut next, sentence);
+        if next.contains(SCRATCH) {
+            return self.settle(&next);
+        }
         self.done = next.len();
         if self.all.strip_prefix(&next).is_some_and(|after| after.starts_with(' ') || next.ends_with(unspaced)) {
             return Edit::default();
@@ -81,20 +206,44 @@ impl Typed {
     pub fn finish(&mut self, rest: &str) -> Edit {
         let mut next = self.all[..self.done].to_owned();
         append(&mut next, rest);
-        self.done = next.len();
-        self.change(next)
+        self.settle(&next)
     }
 
     pub fn into_text(self) -> String {
         self.all
     }
 
-    fn change(&mut self, next: String) -> Edit {
-        let same = common(&self.all, &next);
-        let edit = Edit { erase: self.all[same..].chars().count(), text: next[same..].to_owned() };
-        self.all = next;
-        edit
+    /// `next` is final.
+    fn settle(&mut self, next: &str) -> Edit {
+        self.scratched |= next.contains(SCRATCH);
+        let (next, scratch) = scratch(next);
+        self.done = next.len();
+        if scratch == 0 {
+            return self.change(next);
+        }
+        // What is here stands between the cursor and what has to go.
+        let erase = std::mem::take(&mut self.all).chars().count();
+        Edit { erase, scratch, ..self.change(next) }
     }
+
+    fn change(&mut self, next: String) -> Edit {
+        let mut same = common(&self.all, &next);
+        // The first word goes as one: whether it keeps its capital depends on all of it, "Man" or "Manchester".
+        let first = |s: &str| s.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(s.len());
+        if same < first(&self.all).max(first(&next)) {
+            same = 0;
+        }
+        let edit = Edit { erase: self.all[same..].chars().count(), scratch: 0, text: next[same..].to_owned(), first: same == 0 };
+        self.all = next;
+        if edit.erase == 0 && edit.text.is_empty() { Edit::default() } else { edit }
+    }
+}
+
+/// `new`, but with the words that are in `old` already the way they are there.
+fn reword(old: &str, new: &str) -> String {
+    let bare = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let same = old.split(' ').zip(new.split(' ')).take_while(|(a, b)| bare(a) == bare(b)).count();
+    old.split(' ').take(same).chain(new.split(' ').skip(same)).collect::<Vec<_>>().join(" ")
 }
 
 /// How many bytes `a` and `b` start with in common, in whole characters.
@@ -111,11 +260,15 @@ fn erasable(c: char) -> bool {
         | '\u{FF00}'..='\u{FF9D}')
 }
 
+/// Without the end mark that the model puts after every guess.
+pub fn unended(guess: &str) -> &str {
+    guess.trim_end_matches(['.', ',', '?', '!', '…', '。', '，', '？', '！'])
+}
+
 /// The start of an unfinished sentence that two guesses in a row agree on, in whole words. The
 /// newest word is often wrong at first, and always followed by a made-up full stop.
 pub fn settled<'a>(before: &str, now: &'a str) -> &'a str {
-    let open = |s: &str| s.trim_end_matches(['.', '?', '!', '…', '。', '？', '！']).len();
-    let (before, now) = (&before[..open(before)], &now[..open(now)]);
+    let (before, now) = (unended(before), unended(now));
     let same = common(before, now);
     let whole = |s: &str| s[same..].chars().next().is_none_or(|c| c == ' ');
     if (whole(before) && whole(now)) || now[..same].chars().next_back().is_some_and(unspaced) {
@@ -162,19 +315,47 @@ pub fn drop_fillers(text: &str, language: &str) -> String {
     out
 }
 
-fn capitalised(word: &str) -> String {
+pub fn capitalised(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
-/// Turns a spoken "new line" or "new paragraph" into one. Only when it stands by itself between
-/// punctuation: "we launched a new line of shoes" stays as it is.
-pub fn line_breaks(text: &str) -> String {
-    const SPOKEN: [(&str, &str); 2] = [("new paragraph", "\n\n"), ("new line", "\n")];
+/// Leaves out words said twice while thinking: "the the budget", "I, I think", "we we're". Only those that nobody
+/// repeats on purpose, unlike "very very" or "had had".
+pub fn drop_repeats(text: &str, language: &str) -> String {
+    const NEVER_TWICE: [&str; 23] = [
+        "a", "an", "and", "because", "but", "for", "he", "i", "if", "its", "my", "of", "or", "our", "she", "the", "their", "they", "to",
+        "we", "with", "your", "from",
+    ];
+    if language.split(['-', '_']).next() != Some("en") {
+        return text.to_owned();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let said = word.to_lowercase();
+        // "We're" after "we" is the same word again.
+        let core = said.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+        if let Some(last) = out.last_mut()
+            && NEVER_TWICE.contains(&core)
+            && last.trim_end_matches(',').to_lowercase() == core
+        {
+            *last = if last.starts_with(char::is_uppercase) { capitalised(word) } else { word.to_owned() };
+            continue;
+        }
+        out.push(word.to_owned());
+    }
+    out.join(" ")
+}
+
+/// Turns a spoken "new line" or "new paragraph" into one, and "scratch that" into `SCRATCH`. Only when it stands by
+/// itself between punctuation: "we launched a new line of shoes" stays as it is.
+pub fn commands(text: &str) -> String {
+    const SPOKEN: [(&str, &str); 3] = [("new paragraph", "\n\n"), ("new line", "\n"), ("scratch that", "\u{8}")];
     let mut out = String::with_capacity(text.len());
+    let mut capital = false;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let alone = matches!(out.trim_end_matches(' ').chars().next_back(), None | Some('.' | ',' | '!' | '?' | ';' | ':' | '\n'));
+        let alone = matches!(out.trim_end_matches(' ').chars().next_back(), None | Some('.' | ',' | '!' | '?' | ';' | ':' | '\n' | SCRATCH));
         let hit = alone
             .then(|| {
                 SPOKEN.iter().find_map(|&(phrase, mark)| {
@@ -187,12 +368,9 @@ pub fn line_breaks(text: &str) -> String {
             out.truncate(out.trim_end_matches([' ', ',']).len());
             out.push_str(mark);
             rest = after.trim_start_matches(['.', ',', '!', '?', ';', ':', ' ']);
-            if let Some(first) = rest.chars().next() {
-                out.extend(first.to_uppercase());
-                rest = &rest[first.len_utf8()..];
-            }
+            capital = true;
         } else {
-            out.push(c);
+            if std::mem::take(&mut capital) { out.extend(c.to_uppercase()) } else { out.push(c) }
             rest = &rest[c.len_utf8()..];
         }
     }
@@ -337,8 +515,89 @@ mod tests {
             ("New line items are here.", "New line items are here."),
             ("Привет. New line. Да.", "Привет.\nДа."),
         ] {
-            assert_eq!(line_breaks(said), meant);
+            assert_eq!(commands(said), meant);
         }
+    }
+
+    #[test]
+    fn words_said_twice_by_accident_go() {
+        for (said, meant) in [
+            ("Check the the budget before we we send it.", "Check the budget before we send it."),
+            ("The the budget. I, I think we we're done.", "The budget. I think we're done."),
+            ("It was very very good that that had had an end.", "It was very very good that that had had an end."),
+            ("Give it to me. Me too, to be fair. It has the. The end.", "Give it to me. Me too, to be fair. It has the. The end."),
+        ] {
+            assert_eq!(drop_repeats(said, "en"), meant);
+        }
+        assert_eq!(drop_repeats("a a", "pl"), "a a");
+    }
+
+    #[test]
+    fn scratch_that_takes_the_sentence_before_it() {
+        for (said, meant, unmet) in [
+            ("One. Two. Scratch that. Three.", "One. Three.", 0),
+            ("Meet on Friday, scratch that, meet on Monday.", "Meet on Monday.", 0),
+            ("One. Two. Scratch that. Scratch that. Three.", "Three.", 0),
+            ("Hi Sam. New line. Ask Dr. Who at 3.5. Scratch that.", "Hi Sam.\n", 0),
+            ("Scratch that. Three.", "Three.", 1),
+            ("One. Scratch that. Scratch that.", "", 1),
+            ("Don't scratch that itch.", "Don't scratch that itch.", 0),
+        ] {
+            assert_eq!(scratch(&commands(said)), (meant.to_owned(), unmet), "{said}");
+        }
+    }
+
+    #[test]
+    fn scratched_words_are_deleted_where_they_were_typed() {
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        apply(&mut screen, &typed.sentence("One."));
+        apply(&mut screen, &typed.sentence("Two."));
+        apply(&mut screen, &typed.words("Scratch that. And"));
+        apply(&mut screen, &typed.sentence(&commands("Scratch that.")));
+        assert_eq!(screen, "One.");
+        apply(&mut screen, &typed.finish("And three."));
+        assert_eq!(screen, "One. And three.");
+        // Nothing of this dictation is left between the cursor and the one before.
+        let mut typed = Typed::default();
+        typed.words("Scratch");
+        assert_eq!(typed.finish(&commands("Scratch that. So")), Edit { erase: 7, scratch: 1, text: "So".into(), first: true });
+    }
+
+    #[test]
+    fn a_sentence_is_deleted_only_where_it_is() {
+        assert_eq!(erase_to("One. Two three. ", "Two three."), Some(11));
+        assert_eq!(erase_to("I said two three", "Two three."), Some(9));
+        for before in ["One. Two three. And", "", "Antwo three."] {
+            assert_eq!(erase_to(before, "Two three."), None, "{before}");
+        }
+        assert_eq!(erase_to("One.", ""), None);
+    }
+
+    #[test]
+    fn a_dictation_fits_the_text_around_it() {
+        for (before, after, said, meant) in [
+            ("", "type a message", "The end.", "The end. "),
+            ("One. ", "", "The end.", "The end. "),
+            ("One.", "", "The end.", " The end. "),
+            ("I think", "", "The end.", " the end. "),
+            ("I think ", "it works.", "The end.", "the end "),
+            ("I think", " it works.", "The end.", " the end"),
+            ("Yes, (", ") he said", "The end.", "the end"),
+            ("Hi Sam,\n", "\nbest", "The end.", "The end. "),
+            ("~ % ", "", "The end.", "The end. "),
+            ("你好", "", "再见。", "再见。 "),
+        ] {
+            let fit = Fit::new(before, after);
+            let mut text = fit.first(said, true);
+            if fit.drops_stop(said) {
+                text.pop();
+            }
+            if fit.ends_with_space(true) {
+                text.push(' ');
+            }
+            assert_eq!(text, meant, "{before}|{after}");
+        }
+        assert_eq!(Fit::new("I think", "").first("Monday", false), " Monday");
     }
 
     #[test]
@@ -375,6 +634,36 @@ mod tests {
         apply(&mut screen, &typed.finish(""));
         assert_eq!(screen, "Can you move the review? I will send it.");
         assert_eq!(typed.into_text(), screen);
+    }
+
+    #[test]
+    fn a_long_sentence_is_not_typed_again_for_every_doubt() {
+        let (mut typed, mut screen) = (Typed::default(), String::new());
+        let long = "can you move the design review to Thursday afternoon";
+        apply(&mut screen, &typed.words(long));
+        // A comma near the start comes and goes.
+        for open in ["can you, move the design review to Thursday afternoon please", "Can you move the design review to Thursday afternoon please send"] {
+            let edit = typed.words(open);
+            assert_eq!(edit.erase, 0, "{open}");
+            apply(&mut screen, &edit);
+        }
+        assert_eq!(screen, format!("{long} please send"));
+        // Another word: only when it is heard twice.
+        let other = "can we move the design review to Thursday afternoon please send it";
+        assert_eq!(typed.words(other), Edit::default());
+        apply(&mut screen, &typed.words(other));
+        assert_eq!(screen, other);
+        let last = "Can we, move the design review to Thursday afternoon, please?";
+        apply(&mut screen, &typed.sentence(last));
+        assert_eq!(screen, last);
+    }
+
+    #[test]
+    fn the_first_word_changes_as_one() {
+        let mut typed = Typed::default();
+        typed.words("Man");
+        assert_eq!(typed.words("Manchester is"), Edit { erase: 3, scratch: 0, text: "Manchester is".into(), first: true });
+        assert_eq!(typed.words("Manchester, is far"), Edit { erase: 3, scratch: 0, text: ", is far".into(), first: false });
     }
 
     #[test]

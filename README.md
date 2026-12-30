@@ -4,16 +4,24 @@ Local voice dictation for the Mac. Hold **⌥ Space**, speak, let go, and the te
 Speech is turned into text on your Mac and never leaves it. Yono uses the internet only to download a language you ask for, from GitHub.
 
 - **Hold** to dictate, or **tap** to start and tap again to stop.
-- **Escape** cancels. Nothing is pasted.
+- **Escape** cancels. What was typed while you spoke stays.
 - History, your words, and settings are in the window. Yono itself lives in the menu bar: its icon
   turns yellow while it listens, a click opens the window, and a right-click shows the menu. Closing the window leaves
   Yono running, and takes it out of the Dock.
-- You pick when text appears, in Settings: when you finish, sentence by sentence, or word by word while you speak.
+- You pick when text appears, in Settings: when you finish, sentence by sentence, word by word, or instantly, the moment
+  you say it.
 - 89 languages and variants. English, Russian and Ukrainian are built in; the others are downloaded once (30 to 40 MB)
   under **Languages**. With more than one, Yono hears which one you speak.
 - Names and terms you add under **My Words** are listened for. What Yono still gets wrong, **Replacements** puts
   right.
-- "Um" and "uh" are left out, and "new line" or "new paragraph", said on its own, makes one.
+- Names in the window you write in are listened for too. Yono reads its text when you start talking, uses it for that one
+  dictation, and saves and sends nothing. Password fields, password managers and Yono itself are skipped. The switch is under
+  **My Words**.
+- "Um", "uh" and words said twice by accident ("the the") are left out. "New line" or "new paragraph", said on its own,
+  makes one.
+- "Scratch that", said on its own, deletes the sentence before it, also one from the last dictation if it is still right
+  before the cursor.
+- In the middle of a sentence, Yono starts without a capital letter and ends without a full stop.
 
 Built with [Rune](https://github.com/anomalyco/rune) and [tinyasr](https://github.com/dkaraush/tinyasr).
 
@@ -27,7 +35,7 @@ open target/bundle/Yono.app
 ```
 
 macOS asks for two permissions: **Microphone**, to hear you, and **Accessibility**, to paste into other apps.
-Without Accessibility, the text is left on the clipboard for you to paste.
+Accessibility is also what lets Yono read the names on screen. Without it, the text is left on the clipboard for you to paste.
 
 `bundle.sh` signs the app with a key that `signing.sh` makes for this Mac the first time, in its own keychain
 (`~/Library/Keychains/yono-signing.keychain-db`), which it adds to your keychain list. That way macOS keeps the

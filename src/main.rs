@@ -4,11 +4,15 @@
 compile_error!("Yono runs on macOS only for now: src/macos.rs is the part to port.");
 
 mod app;
+mod dictionary;
 mod engine;
 mod macos;
+mod memory;
 mod mic;
+mod names;
 mod packs;
 mod pill;
+mod screen;
 mod session;
 mod store;
 mod text;
@@ -26,14 +30,19 @@ use session::Status;
 use store::{Entry, Settings, Store};
 use text::Replacement;
 
+#[global_allocator]
+static MEMORY: memory::Frugal = memory::Frugal;
+
 const APP_ID: &str = "app.yono.Yono";
 /// Under the menu bar, which is tallest beside a notch. Whatever is being written is further down.
 const PILL_MARGIN: f32 = 30.0;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("transcribe") {
-        return transcribe(args);
+    match args.next().as_deref() {
+        Some("transcribe") => return transcribe(args),
+        Some("reach") => return reach(args),
+        _ => {}
     }
     run();
     ExitCode::SUCCESS
@@ -138,7 +147,7 @@ fn menu_bar(handle: &AppHandle<Yono>, settings: &Settings) -> Option<Tray> {
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&handle),
         TrayEvent::Menu(id) => match id.as_str() {
-            "dictate" => handle.update(|s, tx| s.toggle(tx)),
+            "dictate" => handle.update(|s, tx| s.toggle_from_menu(tx)),
             "paste" => handle.update(|s, _| s.paste_last()),
             "open" => open(&handle),
             "quit" => handle.quit(),
@@ -208,19 +217,37 @@ fn tray_icon(listening: bool) -> TrayIcon {
     TrayIcon::rgba(SIZE as u32, SIZE as u32, pixels).template(!listening)
 }
 
-/// `yono transcribe FILE... [--language ru | --language en,ru] [--words Yono,Rune]`
+/// `yono reach FILE PID...`: how much Yono can read of these apps, without what it says. Accessibility goes by who
+/// started a program, so: `open -n -a Yono --args reach FILE PID...`
+fn reach(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args;
+    let (Some(file), mut out) = (args.next(), String::new()) else { return ExitCode::from(2) };
+    for pid in args.filter_map(|pid| pid.parse().ok()) {
+        let start = std::time::Instant::now();
+        let seen = screen::read(pid);
+        let words: usize = seen.iter().map(|(text, _)| text.split_whitespace().count()).sum();
+        let (took, start) = (start.elapsed(), std::time::Instant::now());
+        let cursor = screen::around(pid)
+            .map_or("no cursor".to_owned(), |(before, after)| format!("{} characters before the cursor and {} after", before.chars().count(), after.chars().count()));
+        out += &format!("{pid}: {} texts, {words} words, in {took:?}; {cursor}, in {:?}\n", seen.len(), start.elapsed());
+    }
+    if std::fs::write(file, out).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// `yono transcribe FILE... [--language ru | --language en,ru] [--words Yono,Rune] [--screen TEXTFILE]`
 fn transcribe(args: impl Iterator<Item = String>) -> ExitCode {
-    let (mut files, mut language, mut words) = (Vec::new(), "en".to_owned(), Vec::new());
+    let (mut files, mut language, mut words, mut seen) = (Vec::new(), "en".to_owned(), Vec::new(), screen::Seen::new());
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--language" => language = args.next().unwrap_or(language),
             "--words" => words = args.next().unwrap_or_default().split(',').map(|w| w.trim().to_owned()).collect(),
+            "--screen" => seen.extend(args.next().and_then(|f| std::fs::read_to_string(f).ok()).map(|text| (text, 1.0))),
             _ => files.push(arg),
         }
     }
     if files.is_empty() {
-        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE] [--words WORD,WORD]");
+        eprintln!("usage: yono transcribe FILE... [--language CODE | --language CODE,CODE] [--words WORD,WORD] [--screen TEXTFILE]");
         return ExitCode::from(2);
     }
     let run = || -> Result<(), String> {
@@ -229,7 +256,11 @@ fn transcribe(args: impl Iterator<Item = String>) -> ExitCode {
         for file in &files {
             let samples = mic::read_wav(file)?;
             let spoken = if languages.len() > 1 { models.detect(&samples, &languages)? } else { Some(language.clone()) };
-            let text = spoken.map(|l| engine::transcribe(&*models.get(&l)?, &samples, &l, &words)).transpose()?;
+            let transcribe = |l: String| {
+                let model = models.get(&l)?;
+                engine::transcribe(&model, &samples, &l, &names::Names::new(&words, &seen, &model, &l))
+            };
+            let text = spoken.map(transcribe).transpose()?;
             println!("{}", text.unwrap_or_default());
         }
         Ok(())
@@ -280,7 +311,7 @@ const SCENES: &[Scene<Yono>] = &[
     ("settings", |s| s.page = Page::Settings),
     ("settings-menu", |s| {
         s.page = Page::Settings;
-        s.settings.typing = store::Typing::ByWord;
+        s.settings.typing = store::Typing::Instant;
         s.menu = Some("typing");
     }),
 ];

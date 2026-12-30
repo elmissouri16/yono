@@ -2127,6 +2127,12 @@ impl Model {
         crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
     }
 
+    /// Yono's addition: the phrases [`Self::build_context`] would pick, best first.
+    pub fn context_phrases(&self, lang: usize, sources: &[(&str, f32)], most: usize) -> Vec<String> {
+        let Some((_, ids)) = self.joiner.out.get(lang) else { return Vec::new() };
+        crate::context::extract_phrases(&self.pieces, ids, sources, most)
+    }
+
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
         let (_, ids) = self.joiner.out.get(lang)?;
@@ -2627,6 +2633,8 @@ impl<'m> Stream<'m> {
     }
 
     /// End of input: pad with silence so the last audio goes through (like sherpa-onnx's tail padding).
+    // Yono's change: unused, see `Session::finish`.
+    #[allow(dead_code)]
     pub fn finish(&mut self) -> Vec<Token> {
         let pad = vec![0.0; (self.window() * 160).max(16000)];
         let mut out = self.accept(&pad);

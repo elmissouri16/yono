@@ -14,11 +14,16 @@ pub enum Status {
     Transcribing,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Said {
+    pub take: u64,
+    pub language: String,
+    /// All of it.
     pub text: String,
-    /// What is left to type, when the rest was typed along the way.
-    pub last: Option<Edit>,
+    /// What is left to do at the cursor.
+    pub edit: Edit,
+    /// The rest was typed along the way.
+    pub typed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,8 +31,10 @@ pub enum Input {
     Press,
     Release,
     Cancel,
-    /// The microphone never opened, or went away.
+    /// The microphone never opened.
     MicFailed,
+    /// The microphone went away in the middle.
+    MicLost,
     /// Take `job` became text, or nothing worth pasting.
     Heard { job: u64, said: Option<Said> },
 }
@@ -87,6 +94,7 @@ impl Session {
                 self.pending.clear();
                 self.take.take().map(|_| Effect::Discard)
             }
+            Input::MicLost => self.take.is_some().then(|| self.finish()),
             Input::MicFailed => self.take.take().map(|_| Effect::Discard),
             Input::Heard { job, said } => {
                 // A cancelled job is no longer pending, so its late answer goes nowhere.
@@ -110,7 +118,7 @@ mod tests {
     use super::*;
 
     fn said(text: &str) -> Said {
-        Said { text: text.into(), last: None }
+        Said { text: text.into(), ..Said::default() }
     }
 
     fn heard(job: u64, text: &str) -> Input {

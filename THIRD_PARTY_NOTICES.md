@@ -9,6 +9,8 @@ Yono contains the following work by others.
 | [Whisper](https://github.com/openai/whisper) tiny encoder, which `tinylid` is made from | `assets/models/tinylid.bin.gz` | MIT |
 | [Rune](https://github.com/anomalyco/rune) | Cargo dependency | See `LICENSE` and `THIRD_PARTY_NOTICES.md` in its repository |
 
+Changes to tinyasr's source are marked "Yono's addition" or "Yono's change", in `src/lib.rs`, `src/model.rs`, `src/context.rs` and `src/session.rs`.
+
 tinyasr's models were trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (ESPnet,
 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)). Its dataset card lists the sources.
 

@@ -1,5 +1,6 @@
 //! Yono's state, and everything that changes it.
 
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use rune::{
@@ -10,18 +11,24 @@ use rune::privacy::Permission;
 use rune_kit::ShortcutRecorderState;
 
 use crate::engine::{Engine, Heard, MOST_WORDS, Progress, Request};
-use crate::macos::{self, Inserted, Paster};
+use crate::dictionary;
+use crate::macos::{self, Inserted, Last, Paster, Piece};
 use crate::mic::Take;
 use crate::packs::{self, Download, Pack};
 use crate::pill::{Mode, Pill};
+use crate::screen::{self, Seen};
 use crate::session::{Effect, Input, Said, Session, Status};
 use crate::store::{self, AUTOMATIC, Entry, Settings, Store, Typing};
 use crate::text::{self, Edit, Replacement, Typed};
 
 /// How often to look for a permission granted in System Settings.
 const PERMISSION_CHECK: f64 = 1.0;
+/// How often to look whether the microphone is still there.
+const MICROPHONE_CHECK: Duration = Duration::from_millis(500);
 /// How often "5 min ago" moves on.
 const AGE_CHECK: f64 = 30.0;
+/// Bytes of earlier dictations that "scratch that" can go back.
+const WRITTEN: usize = 4000;
 /// How long a Copy button says it copied.
 pub const COPIED: f64 = 1.6;
 
@@ -125,12 +132,30 @@ pub struct Yono {
     /// Counts takes, so a microphone that opens late can't speak for a newer one.
     takes: u64,
     dictations: Vec<Dictation>,
+    /// The end of what was dictated since launch, for "scratch that".
+    written: String,
     fetches: u64,
     listening: bool,
     shortcut_id: Option<ShortcutId>,
     escape_id: Option<ShortcutId>,
     next_permission_check: f64,
     next_age_check: f64,
+}
+
+/// Says so when a text couldn't go where it should.
+fn inserted(handle: &AppHandle<Yono>) -> impl FnOnce(Inserted) + Send + 'static {
+    let handle = handle.clone();
+    move |inserted| {
+        let notice = match inserted {
+            Inserted::Pasted => return,
+            Inserted::Copied => "Copied. Press ⌘V to paste it.",
+            Inserted::NotFound => "Yono can't find that sentence here.",
+        };
+        handle.update(move |s, _| {
+            s.permissions = Permissions::read();
+            s.show_status(Some(notice.into()));
+        });
+    }
 }
 
 impl Yono {
@@ -162,6 +187,7 @@ impl Yono {
             take: None,
             takes: 0,
             dictations: Vec::new(),
+            written: String::new(),
             fetches: 0,
             listening: false,
             shortcut_id: None,
@@ -181,6 +207,9 @@ impl Yono {
     pub fn feed(&mut self, input: Input, tx: &mut Tx) {
         if input == Input::Cancel {
             self.dictations.clear();
+            if let Some(services) = &self.services {
+                services.paster.cancel(self.takes);
+            }
         }
         let effect = self.session.step(input, tx.clock());
         let mut notice = None;
@@ -206,7 +235,7 @@ impl Yono {
         // Without access, all the text waits on the clipboard at the end instead.
         let typing = if self.permissions.paste { self.settings.typing } else { Typing::AtEnd };
         self.dictations.push(Dictation { take, job: None, typing, typed: Typed::default() });
-        let request = Request { languages: self.settings.spoken(), typing, words: self.settings.words.clone() };
+        let request = Request { languages: self.settings.spoken(), typing, words: self.settings.words.clone(), screen: self.read_screen() };
         let (progress, reply, opened) = (services.handle.clone(), services.handle.clone(), services.handle.clone());
         let ear = services.engine.listen(
             request,
@@ -218,6 +247,21 @@ impl Yono {
         }));
     }
 
+    /// Starts reading the window in front, where the text will go.
+    fn read_screen(&self) -> Option<Receiver<Seen>> {
+        if !self.settings.screen_names {
+            return None;
+        }
+        let (sees, screen) = channel();
+        if rune::is_headless() {
+            // `YONO_FAKE_SCREEN`: what it says, for check.sh.
+            sees.send(vec![(std::env::var("YONO_FAKE_SCREEN").ok()?, 1.0)]).ok()?;
+        } else {
+            std::thread::spawn(move || sees.send(screen::read_front()));
+        }
+        Some(screen)
+    }
+
     fn microphone_opened(&mut self, take: u64, opened: Result<(), String>, tx: &mut Tx) {
         if take != self.takes || self.take.is_none() {
             return;
@@ -225,8 +269,8 @@ impl Yono {
         match opened {
             Ok(()) => {
                 self.listening = true;
-                self.sound("Tink");
                 self.show_status(None);
+                self.sound("Tink");
             }
             Err(message) => {
                 self.feed(Input::MicFailed, tx);
@@ -251,25 +295,28 @@ impl Yono {
         let text = self.tidy(&progress.text, &progress.language, progress.finished);
         let typed = &mut self.dictations[i].typed;
         let edit = if progress.finished { typed.sentence(&text) } else { typed.words(&text) };
-        self.type_out(edit);
+        if edit != Edit::default() {
+            let piece = self.piece(take, edit, &progress.language);
+            self.type_out(piece);
+        }
     }
 
     fn heard(&mut self, take: u64, result: Result<Heard, String>, tx: &mut Tx) {
         let Some(i) = self.dictations.iter().position(|d| d.take == take) else { return };
         let mut dictation = self.dictations.remove(i);
-        let (said, problem) = match result {
-            Ok(heard) if dictation.typing != Typing::AtEnd => {
-                let rest = text::close(&self.tidy(&heard.rest, &heard.language, true));
-                let last = Some(dictation.typed.finish(&rest));
-                (Said { text: dictation.typed.into_text(), last }, None)
+        let typed = dictation.typing != Typing::AtEnd;
+        let (edit, language, problem) = match result {
+            Ok(heard) => {
+                let cut = heard.cut.then(|| "Yono wrote the first ten minutes.".to_owned());
+                let rest = if typed { &heard.rest } else { &heard.text };
+                let rest = text::close(&self.tidy(rest, &heard.language, true));
+                (dictation.typed.finish(&rest), heard.language, cut)
             }
-            Ok(heard) => (Said { text: text::close(&self.tidy(&heard.text, &heard.language, true)), last: None }, None),
-            Err(message) => {
-                let last = (dictation.typing != Typing::AtEnd).then(Edit::default);
-                (Said { text: dictation.typed.into_text(), last }, Some(message))
-            }
+            Err(message) => (Edit::default(), String::new(), Some(message)),
         };
-        let said = (!said.text.trim().is_empty()).then_some(said);
+        let scratched = dictation.typed.scratched;
+        let said = Said { take, language, text: dictation.typed.into_text(), edit, typed };
+        let said = (scratched || said.edit != Edit::default() || !said.text.trim().is_empty()).then_some(said);
         match dictation.job {
             Some(job) => self.feed(Input::Heard { job, said }, tx),
             None => self.feed(Input::MicFailed, tx), // The engine gave up while the key was still down.
@@ -283,11 +330,11 @@ impl Yono {
     fn tidy(&self, said: &str, language: &str, finished: bool) -> String {
         let mut text = said.trim().to_owned();
         if self.settings.drop_fillers {
-            text = text::drop_fillers(&text, language);
+            text = text::drop_repeats(&text::drop_fillers(&text, language), language);
         }
         // "New line" may still go on as "new line of shoes".
         if self.settings.line_breaks && finished {
-            text = text::line_breaks(&text);
+            text = text::commands(&text);
         }
         // The user's replacements come first, so they win over a spelling of the same length.
         let rules: Vec<_> = self.settings.replacements.iter().cloned().chain(text::spellings(&self.settings.words)).collect();
@@ -295,15 +342,16 @@ impl Yono {
     }
 
     fn insert(&mut self, said: Said) {
-        match said.last {
-            Some(mut last) => {
-                if self.settings.trailing_space {
-                    last.text.push(' ');
-                }
-                self.type_out(last);
-            }
-            None => self.paste(&said.text),
+        let mut piece = self.piece(said.take, said.edit, &said.language);
+        piece.last = Some(Last { text: said.text.clone(), space: self.settings.trailing_space });
+        if said.typed { self.type_out(piece) } else { self.paste(piece) }
+        // All of it may have been scratched.
+        if said.text.trim().is_empty() {
+            return;
         }
+        text::append(&mut self.written, &said.text);
+        let old = self.written.len().saturating_sub(WRITTEN);
+        self.written.drain(..self.written.ceil_char_boundary(old));
         self.now = store::now();
         if self.settings.keep_days != Some(0) {
             let id = self.history.iter().map(|e| e.id).max().unwrap_or(0) + 1;
@@ -313,45 +361,54 @@ impl Yono {
         self.save_history();
     }
 
-    fn type_out(&self, edit: Edit) {
-        if let Some(services) = self.services.as_ref().filter(|_| edit != Edit::default() && !rune::is_headless()) {
-            services.paster.type_out(edit);
+    /// `edit`, with what the paster needs to know about it.
+    fn piece(&mut self, take: u64, edit: Edit, language: &str) -> Piece {
+        let earlier = (0..edit.scratch)
+            .map(|_| self.written.split_off(text::last_sentence(&self.written)).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let first = edit.text.split_whitespace().next().unwrap_or_default();
+        let mine = || self.settings.words.iter().any(|w| w.split(' ').next().is_some_and(|w| first.starts_with(w)));
+        let small = edit.first && language.starts_with("en") && dictionary::small(first) && !mine();
+        Piece { take, edit, earlier, fit: self.settings.fit, small, last: None }
+    }
+
+    fn type_out(&self, piece: Piece) {
+        if let Some(services) = self.services.as_ref().filter(|_| !rune::is_headless()) {
+            services.paster.type_out(piece, inserted(&services.handle));
         }
     }
 
-    fn sound(&self, name: &str) {
+    fn sound(&self, name: &'static str) {
         if self.settings.sounds && !rune::is_headless() {
             macos::play(name);
         }
     }
 
-    fn paste(&self, text: &str) {
-        let Some(services) = &self.services else { return };
-        if rune::is_headless() {
-            return; // Never the real clipboard or keyboard.
+    fn paste(&self, piece: Piece) {
+        // Headless: never the real clipboard or keyboard.
+        if let Some(services) = self.services.as_ref().filter(|_| !rune::is_headless()) {
+            services.paster.insert(piece, inserted(&services.handle));
         }
-        let mut text = text.to_owned();
-        if self.settings.trailing_space {
-            text.push(' ');
-        }
-        let handle = services.handle.clone();
-        services.paster.insert(text, move |inserted| {
-            if inserted == Inserted::Copied {
-                handle.update(|s, _| {
-                    s.permissions = Permissions::read();
-                    s.show_status(Some("Copied. Press ⌘V to paste it.".into()));
-                });
-            }
-        });
     }
 
     pub fn paste_last(&mut self) {
-        if let Some(last) = self.history.first() {
-            self.paste(&last.text);
+        if let Some(text) = self.history.first().map(|e| e.text.clone()) {
+            let mut piece = self.piece(0, Edit { text: text.clone(), first: true, ..Edit::default() }, "");
+            piece.last = Some(Last { text, space: self.settings.trailing_space });
+            self.paste(piece);
         }
     }
 
-    /// Start or finish from the menu bar, where no key is held.
+    /// The menu bar's "Start Dictation" and "Finish Dictation".
+    pub fn toggle_from_menu(&mut self, tx: &mut Tx) {
+        if let Some(services) = &self.services {
+            services.paster.menu_used();
+        }
+        self.toggle(tx);
+    }
+
+    /// Start or finish where no key is held.
     pub fn toggle(&mut self, tx: &mut Tx) {
         self.feed(Input::Press, tx);
         self.feed(Input::Release, tx);
@@ -660,6 +717,15 @@ pub fn poll(s: &mut Yono, now: f64, tx: &mut Tx) -> bool {
             s.permissions = fresh;
         }
         tx.wake_at(s.next_permission_check);
+    }
+    if let Some(take) = &s.take {
+        if take.is_lost() {
+            s.feed(Input::MicLost, tx);
+            s.show_status(Some("The microphone was disconnected.".into()));
+            changed = true;
+        } else {
+            tx.wake_after(MICROPHONE_CHECK);
+        }
     }
     if let Some((_, at)) = s.copied {
         if now - at >= COPIED {

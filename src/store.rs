@@ -31,14 +31,18 @@ pub struct Settings {
     #[serde(skip_serializing)]
     pub type_live: bool,
     pub drop_fillers: bool,
-    /// "New line" and "new paragraph" make one.
+    /// "New line" and "new paragraph" make one, and "scratch that" deletes the last sentence.
     pub line_breaks: bool,
     pub sounds: bool,
     pub trailing_space: bool,
+    /// Begin and end the way the text around the cursor needs.
+    pub fit: bool,
     /// Days a dictation stays in History. None keeps them; Some(0) saves none.
     pub keep_days: Option<u64>,
     /// Names and terms to listen for, newest first, written the way the user does.
     pub words: Vec<String>,
+    /// Also listen for the names in the window in front.
+    pub screen_names: bool,
     pub replacements: Vec<Replacement>,
 }
 
@@ -55,8 +59,10 @@ impl Default for Settings {
             line_breaks: true,
             sounds: false,
             trailing_space: true,
+            fit: true,
             keep_days: Some(7),
             words: Vec::new(),
+            screen_names: true,
             replacements: Vec::new(),
         }
     }
@@ -70,6 +76,8 @@ pub enum Typing {
     AtEnd,
     BySentence,
     ByWord,
+    /// Every guess at once, before it is sure.
+    Instant,
 }
 
 impl Settings {

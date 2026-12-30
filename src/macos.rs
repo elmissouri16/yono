@@ -1,7 +1,9 @@
 //! The parts of macOS Rune doesn't cover: pasting into another app, and the permission for it.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -10,7 +12,8 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPa
 use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSString};
 use rune::privacy;
 
-use crate::text::Edit;
+use crate::screen;
+use crate::text::{self, Edit, Fit};
 
 const KEY_V: u16 = 9;
 const KEY_RETURN: u16 = 36;
@@ -85,46 +88,87 @@ pub enum Inserted {
     Pasted,
     /// Pasting isn't allowed or failed, so the text waits on the clipboard.
     Copied,
+    /// The sentence to delete isn't at the cursor, or the app doesn't tell.
+    NotFound,
 }
 
 type Reply = Box<dyn FnOnce(Inserted) + Send>;
 
+/// Part of a dictation on its way to the cursor, or all of it.
+#[derive(Clone, Debug, Default)]
+pub struct Piece {
+    pub take: u64,
+    pub edit: Edit,
+    /// The sentences that `edit.scratch` counts, the last one first.
+    pub earlier: Vec<String>,
+    /// Make it suit the text around the cursor.
+    pub fit: bool,
+    /// The first word has a capital only because it starts a sentence.
+    pub small: bool,
+    pub last: Option<Last>,
+}
+
+/// What the end of a dictation needs to know.
+#[derive(Clone, Debug, Default)]
+pub struct Last {
+    /// All that was written.
+    pub text: String,
+    /// The user likes a space after it.
+    pub space: bool,
+}
+
 enum Task {
-    Paste(String, Reply),
-    Type(Edit),
+    Paste(Piece, Reply),
+    Type(Piece, Reply),
+    MenuUsed,
 }
 
 /// Inserts one text at a time: the next waits until the clipboard is back to what it was.
 #[derive(Clone)]
 pub struct Paster {
     tasks: Sender<Task>,
+    /// The newest take that was cancelled.
+    cancelled: Arc<AtomicU64>,
 }
 
 impl Paster {
     pub fn start() -> Self {
         let (tasks, inbox) = channel::<Task>();
+        let cancelled = Arc::<AtomicU64>::default();
+        let stop = cancelled.clone();
         std::thread::spawn(move || {
             raise_thread_priority();
-            let mut place = None;
+            let mut hand = Hand { cancelled: stop, ..Hand::default() };
             for task in inbox {
                 objc2::rc::autoreleasepool(|_| match task {
-                    Task::Paste(text, reply) => insert(&NSPasteboard::generalPasteboard(), &text, reply),
-                    Task::Type(edit) => type_out(&edit, &mut place),
+                    Task::Paste(piece, reply) => hand.paste(&piece, reply),
+                    Task::Type(piece, reply) => hand.type_out(&piece, reply),
+                    Task::MenuUsed => hand.menu_used(),
                 });
             }
         });
-        Self { tasks }
+        Self { tasks, cancelled }
     }
 
-    /// Pastes `text` at the cursor of the app in front; `reply` runs on the paster's thread.
-    pub fn insert(&self, text: String, reply: impl FnOnce(Inserted) + Send + 'static) {
-        self.tasks.send(Task::Paste(text, Box::new(reply))).ok();
+    /// Drops what is still waiting of this take and all before it.
+    pub fn cancel(&self, take: u64) {
+        self.cancelled.store(take, Ordering::Release);
+    }
+
+    /// The last clicks were on Yono's own menu, so the cursor is where it was.
+    pub fn menu_used(&self) {
+        self.tasks.send(Task::MenuUsed).ok();
+    }
+
+    /// Pastes a whole dictation at the cursor of the app in front; `reply` runs on the paster's thread.
+    pub fn insert(&self, piece: Piece, reply: impl FnOnce(Inserted) + Send + 'static) {
+        self.tasks.send(Task::Paste(piece, Box::new(reply))).ok();
     }
 
     /// Makes an edit with key presses. Works while the shortcut is still held, where ⌘V can't, and
     /// leaves the clipboard alone.
-    pub fn type_out(&self, edit: Edit) {
-        self.tasks.send(Task::Type(edit)).ok();
+    pub fn type_out(&self, piece: Piece, reply: impl FnOnce(Inserted) + Send + 'static) {
+        self.tasks.send(Task::Type(piece, Box::new(reply))).ok();
     }
 }
 
@@ -235,16 +279,139 @@ fn press_command_v() -> bool {
     }
 }
 
-/// Key presses that carry their own text, so the keyboard layout doesn't matter.
-fn type_out(edit: &Edit, last: &mut Option<Place>) {
-    // Somewhere else, the characters before the cursor are the user's own.
-    let place = Place::now();
-    if last.replace(place) == Some(place) {
-        for _ in 0..edit.erase {
-            post_key(KEY_BACKSPACE, 0, &[]);
+/// What the paster remembers from one piece to the next.
+#[derive(Default)]
+struct Hand {
+    place: Option<Place>,
+    /// Characters typed there so far. What is before them is the user's own.
+    typed: usize,
+    /// The place before that, and the characters typed there.
+    left: Option<(Place, usize)>,
+    cancelled: Arc<AtomicU64>,
+    /// How the take in progress fits in.
+    fit: Option<(u64, Fit)>,
+}
+
+impl Hand {
+    /// `paste_last` belongs to no take, and is take 0.
+    fn is_cancelled(&self, take: u64) -> bool {
+        take != 0 && take <= self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn paste(&mut self, piece: &Piece, reply: Reply) {
+        if self.is_cancelled(piece.take) {
+            return;
+        }
+        (self.fit, self.place) = (None, None);
+        if !can_paste() {
+            return insert(&NSPasteboard::generalPasteboard(), &piece.edit.text, reply);
+        }
+        let found = scratch(&piece.earlier);
+        let text = self.suited(piece).0;
+        if !found {
+            reply(Inserted::NotFound);
+            if !text.is_empty() {
+                insert(&NSPasteboard::generalPasteboard(), &text, Box::new(|_| {}));
+            }
+        } else if !text.is_empty() {
+            insert(&NSPasteboard::generalPasteboard(), &text, reply);
         }
     }
-    for (i, line) in edit.text.split('\n').enumerate() {
+
+    fn type_out(&mut self, piece: &Piece, reply: Reply) {
+        self.look();
+        self.erase(piece.edit.erase, piece.take);
+        if self.is_cancelled(piece.take) {
+            return;
+        }
+        if !piece.earlier.is_empty() {
+            (self.fit, self.typed) = (None, 0);
+            if !scratch(&piece.earlier) {
+                reply(Inserted::NotFound);
+            }
+        }
+        let (text, stop) = self.suited(piece);
+        if stop {
+            self.erase(1, piece.take);
+        }
+        type_text(&text);
+        self.typed += text.chars().count();
+    }
+
+    /// Whether typing still goes where it went before.
+    fn look(&mut self) -> bool {
+        let place = Place::now();
+        if self.place == Some(place) {
+            return true;
+        }
+        self.left = self.place.map(|left| (left, self.typed));
+        (self.place, self.typed) = (Some(place), 0);
+        false
+    }
+
+    /// Deletes what was typed here, and nothing else.
+    fn erase(&mut self, count: usize, take: u64) {
+        for _ in 0..count.min(self.typed) {
+            if self.is_cancelled(take) || !self.look() {
+                return;
+            }
+            post_key(KEY_BACKSPACE, 0, &[]);
+            self.typed -= 1;
+        }
+    }
+
+    /// Opening the menu and choosing from it are two clicks.
+    fn menu_used(&mut self) {
+        let now = Place::now();
+        let same = |place: Place| place.app == now.app && now.clicks.wrapping_sub(place.clicks) <= 2;
+        if let Some((_, typed)) = self.left.take_if(|(place, _)| same(*place)) {
+            self.typed += typed;
+        } else if !self.place.is_some_and(same) {
+            return;
+        }
+        self.place = Some(now);
+    }
+
+    /// What to write for `piece`, and whether to delete the full stop written before.
+    fn suited(&mut self, piece: &Piece) -> (String, bool) {
+        let known = self.fit.filter(|(take, _)| *take == piece.take).map(|(_, fit)| fit);
+        let fit = known.unwrap_or_else(|| {
+            let around = if piece.fit { screen::around_cursor() } else { None };
+            around.map(|(before, after)| Fit::new(&before, &after)).unwrap_or_default()
+        });
+        self.fit = Some((piece.take, fit));
+        let mut text = piece.edit.text.clone();
+        if piece.edit.first {
+            text = if known.is_none() { fit.first(&text, piece.small) } else { fit.again(&text, piece.small) };
+        }
+        let Some(last) = piece.last.as_ref().filter(|l| !l.text.trim().is_empty()) else { return (text, false) };
+        let stop = fit.drops_stop(&last.text);
+        let typed = stop && text.pop().is_none();
+        if fit.ends_with_space(last.space) {
+            text.push(' ');
+        }
+        (text, typed)
+    }
+}
+
+/// Deletes sentences written earlier. Whether they were there.
+fn scratch(earlier: &[String]) -> bool {
+    earlier.iter().all(|sentence| {
+        // The app may still be busy with the last key presses.
+        (0..5).any(|_| {
+            let count = screen::around_cursor().and_then(|(before, _)| text::erase_to(&before, sentence));
+            for _ in 0..count.unwrap_or(0) {
+                post_key(KEY_BACKSPACE, 0, &[]);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            count.is_some()
+        })
+    })
+}
+
+/// Key presses that carry their own text, so the keyboard layout doesn't matter.
+fn type_text(text: &str) {
+    for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             // Plain Return would send the message in most chat apps.
             post_key(KEY_RETURN, SHIFT, &[]);
@@ -264,6 +431,10 @@ struct Place {
 
 impl Place {
     fn now() -> Self {
+        #[cfg(test)]
+        if let Some(place) = tests::place() {
+            return place;
+        }
         let app = NSWorkspace::sharedWorkspace().frontmostApplication().map_or(-1, |a| a.processIdentifier());
         // SAFETY: both only read a counter of the window server.
         let clicks = [LEFT_CLICK, RIGHT_CLICK].map(|kind| unsafe { CGEventSourceCounterForEventType(HARDWARE_STATE, kind) });
@@ -286,6 +457,10 @@ fn pieces(text: &str) -> Vec<Vec<u16>> {
 }
 
 fn post_key(key: u16, flags: u64, text: &[u16]) {
+    #[cfg(test)]
+    if tests::press(key, text) {
+        return;
+    }
     // SAFETY: each created object is checked for null, used on this thread and released once;
     // `text` outlives the call that copies it.
     unsafe {
@@ -310,13 +485,25 @@ fn post_key(key: u16, flags: u64, text: &[u16]) {
     }
 }
 
-/// One of the system's own short sounds, quietly.
-pub fn play(sound: &str) {
-    if let Some(sound) = NSSound::soundNamed(&NSString::from_str(sound)) {
-        sound.stop(); // Or a quick second one stays silent.
-        sound.setVolume(0.4);
-        sound.play();
-    }
+/// One of the system's own short sounds, quietly. On a thread of its own: starting the speaker can take 70 ms.
+pub fn play(name: &'static str) {
+    static SOUNDS: OnceLock<Sender<&'static str>> = OnceLock::new();
+    let sounds = SOUNDS.get_or_init(|| {
+        let (sounds, inbox) = channel();
+        std::thread::spawn(move || {
+            for name in inbox {
+                objc2::rc::autoreleasepool(|_| {
+                    if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
+                        sound.stop(); // Or a quick second one stays silent.
+                        sound.setVolume(0.4);
+                        sound.play();
+                    }
+                });
+            }
+        });
+        sounds
+    });
+    sounds.send(name).ok();
 }
 
 pub fn sha1(bytes: &[u8]) -> [u8; 20] {
@@ -329,6 +516,92 @@ pub fn sha1(bytes: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        /// Where typing goes, and what each app shows.
+        pub static SCREENS: RefCell<(Place, HashMap<i32, String>)> = RefCell::new((Place { app: 1, clicks: 0 }, HashMap::new()));
+    }
+
+    pub fn place() -> Option<Place> {
+        SCREENS.with_borrow(|s| Some(s.0))
+    }
+
+    /// Never real keys in a test.
+    pub fn press(key: u16, text: &[u16]) -> bool {
+        SCREENS.with_borrow_mut(|(place, screens)| {
+            let screen = screens.entry(place.app).or_default();
+            match key {
+                KEY_BACKSPACE => drop(screen.pop()),
+                KEY_RETURN => screen.push('\n'),
+                _ => screen.push_str(&String::from_utf16(text).unwrap()),
+            }
+        });
+        true
+    }
+
+    fn go(app: i32, clicks: u32) {
+        SCREENS.with_borrow_mut(|s| s.0 = Place { app, clicks });
+    }
+
+    fn shows(app: i32) -> String {
+        SCREENS.with_borrow(|s| s.1.get(&app).cloned().unwrap_or_default())
+    }
+
+    fn write_in(app: i32, text: &str) {
+        SCREENS.with_borrow_mut(|s| s.1.insert(app, text.to_owned()));
+    }
+
+    #[test]
+    fn only_what_was_typed_here_is_ever_deleted() {
+        let (mut hand, mut typed) = (Hand::default(), text::Typed::default());
+        let mine = "Dear Anna, thank you for the lovely dinner. ";
+        write_in(1, "Mine. ");
+        write_in(2, mine);
+        let hear = |hand: &mut Hand, edit| hand.type_out(&Piece { take: 1, edit, ..Piece::default() }, Box::new(|_| {}));
+        hear(&mut hand, typed.words("can you move to thirsty"));
+        hear(&mut hand, typed.words("can you move to Thursday"));
+        assert_eq!(shows(1), "Mine. can you move to Thursday");
+        // Another app in the middle, and then a click in it.
+        go(2, 0);
+        for open in ["can you move to Thursday the", "can we move the date", "can we move the"] {
+            hear(&mut hand, typed.words(open));
+            assert!(shows(2).starts_with(mine), "{}", shows(2));
+        }
+        go(2, 1);
+        write_in(2, mine);
+        hear(&mut hand, typed.finish("Shall we meet?"));
+        assert_eq!(shows(2), format!("{mine}Shall we meet?"));
+        assert_eq!(shows(1), "Mine. can you move to Thursday");
+    }
+
+    #[test]
+    fn stopping_from_the_menu_still_corrects() {
+        let (mut hand, mut typed) = (Hand::default(), text::Typed::default());
+        let piece = |edit| Piece { take: 1, edit, ..Piece::default() };
+        hand.type_out(&piece(typed.words("move it to thirsty")), Box::new(|_| {}));
+        go(1, 2);
+        hand.menu_used();
+        hand.type_out(&piece(typed.finish("Move it to Thursday.")), Box::new(|_| {}));
+        assert_eq!(shows(1), "Move it to Thursday.");
+        // Clicked elsewhere before that: hands off.
+        go(1, 9);
+        hand.menu_used();
+        hand.type_out(&piece(Edit { erase: 5, ..Edit::default() }), Box::new(|_| {}));
+        assert_eq!(shows(1), "Move it to Thursday.");
+    }
+
+    #[test]
+    fn escape_stops_what_is_waiting() {
+        let mut hand = Hand::default();
+        let piece = |take| Piece { take, edit: Edit { text: "word ".into(), ..Edit::default() }, ..Piece::default() };
+        hand.type_out(&piece(1), Box::new(|_| {}));
+        hand.cancelled.store(2, Ordering::Release);
+        hand.type_out(&Piece { edit: Edit { erase: 5, ..Edit::default() }, ..piece(2) }, Box::new(|_| {}));
+        hand.type_out(&piece(3), Box::new(|_| {}));
+        assert_eq!(shows(1), "word word ");
+    }
 
     /// On a board of its own: tests must never touch the user's clipboard.
     #[test]
@@ -353,6 +626,25 @@ mod tests {
 
         write(&board, &[]);
         assert!(snapshot(&board).is_empty(), "an empty clipboard stays empty");
+    }
+
+    #[test]
+    fn a_dictation_typed_in_pieces_fits_in() {
+        let mut hand = Hand { fit: Some((1, Fit::new("I think ", " it works"))), ..Hand::default() };
+        let piece = |text: &str, first, last: Option<&str>| Piece {
+            take: 1,
+            edit: Edit { text: text.into(), first, ..Edit::default() },
+            small: true,
+            last: last.map(|l| Last { text: l.into(), space: true }),
+            ..Piece::default()
+        };
+        assert_eq!(hand.suited(&piece("The end.", true, None)), ("the end.".into(), false));
+        assert_eq!(hand.suited(&piece(" The end.", false, Some("The end. The end."))), (" The end".into(), false));
+        assert_eq!(hand.suited(&piece("", false, Some("The end."))), (String::new(), true));
+        assert_eq!(hand.suited(&piece("", false, Some(""))), (String::new(), false));
+        // The next one, and an app that doesn't tell.
+        let next = Piece { take: 2, ..piece("The end.", true, Some("The end.")) };
+        assert_eq!(hand.suited(&next), ("The end. ".into(), false));
     }
 
     #[test]

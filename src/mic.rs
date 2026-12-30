@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use rune::{AudioInputConfig, AudioInputError, AudioInputStream, MicPermission, Recorder};
+use rune::{AudioInputConfig, AudioInputError, AudioInputState, AudioInputStream, MicPermission, Recorder};
 
 use crate::engine::{Audio, SAMPLE_RATE};
 
@@ -60,6 +60,11 @@ impl Take {
             opened(result);
         });
         take
+    }
+
+    /// Whether the microphone went away.
+    pub fn is_lost(&self) -> bool {
+        lock(&self.stream).as_ref().is_some_and(|s| matches!(s.state(), AudioInputState::DeviceLost(_)))
     }
 
     /// Stops after a short tail. Dropping a take instead cancels it.
