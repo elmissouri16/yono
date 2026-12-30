@@ -1,9 +1,10 @@
 //! The window: History, Languages, My Words, Replacements and Settings.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use rune::{
-    Cx, El, Icon, LoginItemStatus, MicPermission, ScrollSpec, Shortcut, ShortcutError, Transition, Tx, col, el, icon, oklch, row, text,
+    Cx, El, Icon, Image, ImageCache, LoginItemStatus, MicPermission, ScrollSpec, Shortcut, ShortcutError, Transition, Tx, col, el, icon, oklch, row, text,
 };
 use rune_kit::shell::SidebarRow;
 use rune_kit::{
@@ -281,10 +282,19 @@ fn age(seconds: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// Yono's cloud, cut out of the app icon. Read when it is first needed.
+fn cloud() -> El {
+    thread_local! {
+        static CLOUD: Image = {
+            let image = ImageCache::new(Arc::new(|| {})).load(&include_bytes!("../assets/cloud.png")[..]);
+            image.wait().inspect_err(|e| eprintln!("yono: no cloud: {e:?}")).ok();
+            image
+        };
+    }
+    CLOUD.with(|image| el().key("cloud").size(132.0, 126.0).pixels(image.pixels()))
+}
+
 fn empty(k: &Kit, title: &str, hint: El) -> El {
-    let bars = [6.0, 14.0, 24.0, 16.0, 28.0, 16.0, 24.0, 14.0, 6.0].into_iter().fold(row().h(28.0).gap(4.0).center_y(), |r, h| {
-        r.child(el().size(4.0, h).radius(2.0).fill(k.c.border_strong))
-    });
     col()
         .key("empty")
         .w_full()
@@ -292,8 +302,8 @@ fn empty(k: &Kit, title: &str, hint: El) -> El {
         .center()
         .gap(6.0)
         .pb(56.0)
-        .child(bars)
-        .child(el().h(10.0))
+        .child(cloud())
+        .child(el().h(8.0))
         .child(text(title.to_owned()).font(k.ty.body_medium).color(k.c.text_base))
         .child(hint)
 }
