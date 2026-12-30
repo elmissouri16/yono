@@ -11,4 +11,6 @@ if [[ ! -x $rune ]]; then
   cargo install --quiet --locked --git https://github.com/anomalyco/rune --rev $rev --root target/tools rune-cli
 fi
 [[ "$*" == *--sign-identity* ]] || { ./signing.sh; set -- --sign-identity "Yono Local Signing" "$@" }
+# The bundler doesn't look at this variable, and would pack whatever is in target/release.
+[[ -z $CARGO_TARGET_DIR ]] || set -- --target-dir $CARGO_TARGET_DIR "$@"
 $rune bundle --no-default-features --out-dir target/bundle --entitlements assets/Yono.entitlements "$@"

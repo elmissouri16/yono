@@ -56,6 +56,8 @@ pub struct Edit {
 
 /// Stands for a spoken "scratch that" until it is known what comes before it.
 const SCRATCH: char = '\u{8}';
+/// Stands for a spoken "new paragraph".
+const PARAGRAPH: char = '\u{2029}';
 
 /// Takes out the sentence before each `SCRATCH`, and counts those that had none.
 fn scratch(text: &str) -> (String, usize) {
@@ -385,31 +387,76 @@ pub fn drop_repeats(text: &str, language: &str) -> String {
     out.join(" ")
 }
 
+const MARKS: [char; 6] = ['.', ',', '!', '?', ';', ':'];
+
+/// The command that `text` starts with, and what comes after it. "Scratch, that" is one too: it is written so when it is
+/// said over and over.
+fn command(text: &str) -> Option<(char, &str)> {
+    const SPOKEN: [(&str, &str, char); 3] = [("new", "paragraph", PARAGRAPH), ("new", "line", '\n'), ("scratch", "that", SCRATCH)];
+    let word = |text: &str, word: &str| text.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    SPOKEN.iter().find_map(|&(one, two, mark)| {
+        let rest = text.get(one.len()..).filter(|_| word(text, one))?;
+        let rest = rest.strip_prefix(' ').or_else(|| rest.strip_prefix(", ").filter(|_| mark == SCRATCH))?;
+        let after = rest.get(two.len()..).filter(|_| word(rest, two))?;
+        (!after.starts_with(|c: char| c.is_alphanumeric() || "'\u{2019}-".contains(c))).then_some((mark, after))
+    })
+}
+
+pub fn is_command(text: &str) -> bool {
+    command(text).is_some_and(|(_, after)| after.trim_end_matches(MARKS).is_empty())
+}
+
+/// Whether "scratch that" right after `word` may be meant literally: "I want to scratch that".
+pub fn literal_after(word: &str) -> bool {
+    const BEFORE: [&str; 38] = [
+        "to", "can", "could", "will", "would", "should", "shall", "must", "may", "might", "please", "just", "not", "never", "always", "i",
+        "you", "we", "they", "who", "and", "or", "then", "let's", "lets", "don't", "didn't", "doesn't", "won't", "can't", "cannot",
+        "couldn't", "wouldn't", "shouldn't", "i'll", "you'll", "we'll", "they'll",
+    ];
+    BEFORE.contains(&word.to_lowercase().replace('\u{2019}', "'").as_str())
+}
+
+/// Whether a command ends before `after`, so that it isn't "new line of shoes" or "scratch that itch".
+fn ends_there(mark: char, after: &str) -> bool {
+    // Words that start a sentence, and never are what is scratched.
+    const START: [&str; 14] = ["let's", "lets", "i", "i'm", "i'll", "we", "we'll", "we're", "you", "he", "she", "they", "it's", "actually"];
+    if after.is_empty() || after.starts_with(MARKS) {
+        return true;
+    }
+    let next = after.trim_start_matches(' ');
+    let word = next.split([' ', ',', '.']).next().unwrap_or_default().to_lowercase().replace('\u{2019}', "'");
+    let again = command(next).is_some_and(|(m, after)| (mark, m) == (SCRATCH, SCRATCH) || ends_there(m, after));
+    again || (mark == SCRATCH && START.contains(&word.as_str()))
+}
+
 /// Turns a spoken "new line" or "new paragraph" into one, and "scratch that" into `SCRATCH`. Only when it stands by
-/// itself between punctuation: "we launched a new line of shoes" stays as it is.
+/// itself: "we launched a new line of shoes" stays as it is. The model often leaves out the punctuation around "scratch
+/// that", so there it is enough that it can't be about anything else.
 pub fn commands(text: &str) -> String {
-    const SPOKEN: [(&str, &str); 3] = [("new paragraph", "\n\n"), ("new line", "\n"), ("scratch that", "\u{8}")];
     let mut out = String::with_capacity(text.len());
     let mut capital = false;
+    // Right after a "scratch that" with nothing in between.
+    let mut run = false;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let alone = matches!(out.trim_end_matches(' ').chars().next_back(), None | Some('.' | ',' | '!' | '?' | ';' | ':' | '\n' | SCRATCH));
-        let hit = alone
-            .then(|| {
-                SPOKEN.iter().find_map(|&(phrase, mark)| {
-                    let after = rest.get(..phrase.len()).filter(|s| s.eq_ignore_ascii_case(phrase)).map(|_| &rest[phrase.len()..])?;
-                    (after.is_empty() || after.starts_with(['.', ',', '!', '?', ';', ':'])).then_some((after, mark))
-                })
-            })
-            .flatten();
-        if let Some((after, mark)) = hit {
+        let hit = command(rest).filter(|&(mark, after)| {
+            let before = out.trim_end_matches(' ');
+            let alone = before.is_empty() || before.ends_with(MARKS) || before.ends_with(['\n', SCRATCH]);
+            let (apart, last) = (out.ends_with(' '), before.rsplit(' ').next().unwrap_or_default());
+            let again = command(after.trim_start_matches(' ')).is_some_and(|(m, _)| m == SCRATCH);
+            let begins = alone || (mark == SCRATCH && apart && (again || !literal_after(last)));
+            begins && (ends_there(mark, after) || (run && mark == SCRATCH))
+        });
+        if let Some((mark, after)) = hit {
             out.truncate(out.trim_end_matches([' ', ',']).len());
-            out.push_str(mark);
-            rest = after.trim_start_matches(['.', ',', '!', '?', ';', ':', ' ']);
+            if mark == PARAGRAPH { out.push_str("\n\n") } else { out.push(mark) }
+            rest = after.trim_start_matches(|c| c == ' ' || MARKS.contains(&c));
+            run = mark == SCRATCH && after.starts_with(' ');
             capital = true;
         } else {
             if std::mem::take(&mut capital) { out.extend(c.to_uppercase()) } else { out.push(c) }
             rest = &rest[c.len_utf8()..];
+            run = false;
         }
     }
     out
@@ -580,6 +627,18 @@ mod tests {
             ("Scratch that. Three.", "Three.", 1),
             ("One. Scratch that. Scratch that.", "", 1),
             ("Don't scratch that itch.", "Don't scratch that itch.", 0),
+            // Without the punctuation, as the large model likes to write it.
+            ("Wow. Cool. If scratch that scratch that.", "Wow.", 0),
+            ("One. Two. If scratch that, scratch, that, scratch that...", "", 0),
+            ("One. Two. Scratch that scratch that three.", "Three.", 0),
+            ("Meet on Friday scratch that.", "", 0),
+            ("One. Meet on Friday scratch that let's meet on Monday.", "One. Let's meet on Monday.", 0),
+            ("Hi Sam. I am impressed. Scratch that new paragraph. Okay.", "Hi Sam.\n\nOkay.", 0),
+            ("I scratch that scratch that.", "", 1),
+            ("The cat wants to scratch that. Please don\u{2019}t scratch that.", "The cat wants to scratch that. Please don\u{2019}t scratch that.", 0),
+            ("Take it off, then scratch that off the list. Scratch that idea.", "Take it off, then scratch that off the list. Scratch that idea.", 0),
+            ("Scratch that new line of shoes.", "Scratch that new line of shoes.", 0),
+            ("The scratch that's there. A scratch, that is.", "The scratch that's there. A scratch, that is.", 0),
         ] {
             assert_eq!(scratch(&commands(said)), (meant.to_owned(), unmet), "{said}");
         }

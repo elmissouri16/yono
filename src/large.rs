@@ -36,6 +36,10 @@ const REFRESH: usize = 9;
 const PAUSE: usize = 8;
 /// Silence that finishes a sentence with its full stop, which the model leaves out where the user seems to go on.
 const END: usize = SECOND * 4 / 5;
+/// Silence that finishes "scratch that" and the like: it should happen at once.
+const COMMAND: usize = SECOND * 2 / 5;
+/// Silence inside a take that sets such a command apart.
+const APART: usize = SECOND * 3 / 10;
 /// Silence that finishes any sentence.
 const LONG_PAUSE: usize = SECOND * 3;
 /// Audio heard after a sentence before it counts as finished. Until then its last words may still change.
@@ -227,7 +231,8 @@ impl<'l> Live<'l> {
             let open = self.open.clone();
             self.events.push(Event::Partial { open, tail: Vec::new() });
         }
-        if self.quiet >= END && !self.unread && self.open.last().is_some_and(ends_sentence) {
+        let end = if self.open.len().checked_sub(1).is_some_and(|i| self.is_command(i)) { COMMAND } else { END };
+        if self.quiet >= end && !self.unread && self.open.last().is_some_and(ends_sentence) {
             self.finish_all();
         }
         Ok(())
@@ -316,12 +321,37 @@ impl<'l> Live<'l> {
         // Nothing at all, after there were words, is a mistake.
         if !words.is_empty() {
             std::mem::swap(&mut self.open, &mut words);
+            self.set_commands_apart();
             self.steady = self.open.iter().zip(&words).take_while(|(new, old)| new.text == old.text).count();
         }
         self.since = 0;
         self.rest = REFRESH.max(2 * (begun.elapsed().as_secs_f32() / seconds(1)) as usize);
         self.unread = self.quiet < PAUSE;
         Ok(())
+    }
+
+    /// Whether a command such as "scratch that" ends with this word.
+    fn is_command(&self, word: usize) -> bool {
+        word > 0 && text::is_command(&format!("{} {}", self.open[word - 1].text, self.open[word].text))
+    }
+
+    /// The model often writes no punctuation around "scratch that", even when the user pauses there.
+    fn set_commands_apart(&mut self) {
+        let bare = |w: &Word| w.text.ends_with(char::is_alphanumeric);
+        for i in (1..self.open.len()).filter(|&i| self.is_command(i)).collect::<Vec<_>>() {
+            let pause = |word| self.pause_after(word).is_some_and(|(_, long)| long >= APART);
+            let before = i.checked_sub(2);
+            let begins = before.is_none_or(|b| !bare(&self.open[b]) || pause(b));
+            let ends = if i + 1 < self.open.len() { pause(i) } else { self.quiet >= PAUSE };
+            // "I want to scratch that ... from the list."
+            let meant = begins || before.is_some_and(|b| !text::literal_after(&self.open[b].text));
+            if ends && meant && bare(&self.open[i]) {
+                self.open[i].text.push('.');
+            }
+            if let Some(b) = before.filter(|&b| ends && begins && bare(&self.open[b])) {
+                self.open[b].text.push(',');
+            }
+        }
     }
 
     /// Reads what comes after `from` chunks. `again`: differently than the first time.
@@ -444,6 +474,8 @@ mod tests {
         reads: Arc<AtomicUsize>,
         /// Writes nothing for this many seconds, when a long take starts with a loud sound.
         skips: f32,
+        /// Writes no punctuation.
+        bare: bool,
     }
 
     impl Reads for Stand {
@@ -454,14 +486,22 @@ mod tests {
             run.push(samples);
             run.finish();
             let skips = if samples.len() > 12 * 16_000 && samples[..1600].iter().any(|x| x.abs() > 0.05) { self.skips } else { 0.0 };
-            Ok(run.flatten().filter(|w| w.start >= skips).collect())
+            let mut words: Vec<Word> = run.flatten().filter(|w| w.start >= skips).collect();
+            if self.bare {
+                words.iter_mut().for_each(|w| w.text.retain(|c| !".,!?".contains(c)));
+            }
+            Ok(words)
         }
     }
 
     fn stand(skips: f32) -> (Large, Arc<AtomicUsize>) {
+        stand_in(skips, false)
+    }
+
+    fn stand_in(skips: f32, bare: bool) -> (Large, Arc<AtomicUsize>) {
         let reads = Arc::<AtomicUsize>::default();
         let models = Library::new(Folder("/nonexistent".into())).load(&crate::packs::PACKS[0]).unwrap();
-        (Large::new(Box::new(Stand { models, reads: reads.clone(), skips }), &unzip(VAD).unwrap()).unwrap(), reads)
+        (Large::new(Box::new(Stand { models, reads: reads.clone(), skips, bare }), &unzip(VAD).unwrap()).unwrap(), reads)
     }
 
     fn short() -> Vec<f32> {
@@ -514,12 +554,23 @@ mod tests {
         assert!(text.contains("Thursday") && text.ends_with("lunch.") && before > 0, "{text}");
         let so_far = reads.load(Ordering::Relaxed);
         hear(&mut large, &long(1, 25.0), Typing::Instant);
-        assert!(reads.load(Ordering::Relaxed) <= so_far * 2, "read again in silence");
+        // While the user speaks, as often as the computer manages, and then a few times more.
+        let most = short().len() / (REFRESH * CHUNK) + 6;
+        assert!(reads.load(Ordering::Relaxed) - so_far <= most, "read again in silence");
     }
 
     #[test]
     fn skipped_speech_is_read_again() {
         let (text, _) = hear(&mut stand(5.0).0, &long(3, 0.2), Typing::AtEnd);
         assert_eq!(text.matches("Thursday").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn a_pause_sets_scratch_that_apart() {
+        let said = crate::mic::read_wav(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/scratch.wav")).unwrap();
+        for typing in [Typing::Instant, Typing::AtEnd] {
+            let (text, _) = hear(&mut stand_in(0.0, true).0, &said, typing);
+            assert!(text.contains("Friday, Scratch that. Let"), "{text}");
+        }
     }
 }
