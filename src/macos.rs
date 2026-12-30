@@ -390,7 +390,7 @@ impl Hand {
                 return;
             }
             post_key(KEY_BACKSPACE, 0, &[]);
-            self.typed.pop();
+            self.typed.truncate(self.typed.len() - text::keys(&self.typed).last().map_or(0, str::len));
         }
     }
 
@@ -612,12 +612,38 @@ mod tests {
         SCREENS.with_borrow_mut(|(place, screens)| {
             let screen = screens.entry(place.app).or_default();
             match key {
-                KEY_BACKSPACE => drop(screen.pop()),
+                KEY_BACKSPACE => screen.truncate(screen.len() - composed(screen).last().map_or(0, String::len)),
                 KEY_RETURN => screen.push('\n'),
                 _ => screen.push_str(&String::from_utf16(text).unwrap()),
             }
         });
         true
+    }
+
+    /// What macOS takes for one character, and deletes as one.
+    fn composed(text: &str) -> Vec<String> {
+        let (text, mut at, mut out) = (NSString::from_str(text), 0, Vec::new());
+        while at < text.length() {
+            let range = text.rangeOfComposedCharacterSequenceAtIndex(at);
+            out.push(text.substringWithRange(range).to_string());
+            at = range.location + range.length;
+        }
+        out
+    }
+
+    #[test]
+    fn an_emoji_is_one_key_press_as_it_is_for_macos() {
+        let text = "Hi é 👍 👍🏽👍🏽 ❤️‍🔥❤️ ❤ 1️⃣2 👨‍👩‍👧🧑🏽‍💻 🇫🇷🇩🇪 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏳️‍🌈 ✅ ☎️ © ©️ → 🎉!";
+        assert_eq!(text::keys(text).collect::<Vec<_>>(), composed(text));
+        // Corrected or scratched, and what the user wrote before it stays.
+        write_in(1, "Mine 👍🏽");
+        let mut hand = Hand::default();
+        let piece = |erase, text: &str| Piece { take: 1, edit: Edit { erase, text: text.into(), ..Edit::default() }, ..Piece::default() };
+        hand.type_out(&piece(0, " so ❤️👨‍👩‍👧"), Box::new(|_| {}));
+        hand.type_out(&piece(3, "me"), Box::new(|_| {}));
+        assert_eq!(shows(1), "Mine 👍🏽 some");
+        hand.type_out(&piece(9, ""), Box::new(|_| {}));
+        assert_eq!(shows(1), "Mine 👍🏽");
     }
 
     pub fn keys() -> Option<u32> {

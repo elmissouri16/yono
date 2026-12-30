@@ -37,7 +37,7 @@ fn unspaced(c: char) -> bool {
     matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}')
 }
 
-/// What to do at the cursor: delete so many characters before it, then type.
+/// What to do at the cursor: press Backspace so many times, then type.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
     pub erase: usize,
@@ -133,13 +133,14 @@ impl Fit {
     }
 }
 
-/// How many characters before the cursor to delete, so that `sentence` goes. None when something else is there.
+/// How often to press Backspace, so that `sentence` goes. None when something else is there.
 pub fn erase_to(before: &str, sentence: &str) -> Option<usize> {
     let sentence = sentence.trim().trim_end_matches('.');
     let end = before.trim_end().trim_end_matches('.');
     let start = end.char_indices().rev().nth(sentence.chars().count().checked_sub(1)?)?.0;
+    let whole = |key: &str| key.chars().all(erasable) || key.starts_with(emoji) || key.contains(KEYCAP);
     let same = end[start..].to_lowercase() == sentence.to_lowercase() && !end[..start].ends_with(char::is_alphanumeric);
-    (same && before[start..].chars().all(erasable)).then(|| before[start..].chars().count())
+    (same && keys(&before[start..]).all(whole)).then(|| keys(&before[start..]).count())
 }
 
 /// Keeps track of what one dictation has typed.
@@ -222,7 +223,7 @@ impl Typed {
             return self.change(next);
         }
         // What is here stands between the cursor and what has to go.
-        let erase = std::mem::take(&mut self.all).chars().count();
+        let erase = keys(&std::mem::take(&mut self.all)).count();
         Edit { erase, scratch, ..self.change(next) }
     }
 
@@ -233,7 +234,7 @@ impl Typed {
         if same < first(&self.all).max(first(&next)) {
             same = 0;
         }
-        let edit = Edit { erase: self.all[same..].chars().count(), scratch: 0, text: next[same..].to_owned(), first: same == 0 };
+        let edit = Edit { erase: keys(&self.all[same..]).count(), scratch: 0, text: next[same..].to_owned(), first: same == 0 };
         self.all = next;
         if edit.erase == 0 && edit.text.is_empty() { Edit::default() } else { edit }
     }
@@ -248,7 +249,38 @@ fn reword(old: &str, new: &str) -> String {
 
 /// How many bytes `a` and `b` start with in common, in whole characters.
 fn common(a: &str, b: &str) -> usize {
-    a.char_indices().zip(b.chars()).find(|((_, x), y)| x != y).map_or(a.len().min(b.len()), |((i, _), _)| i)
+    keys(a).zip(keys(b)).take_while(|(x, y)| x == y).map(|(x, _)| x.len()).sum()
+}
+
+const KEYCAP: char = '\u{20E3}';
+
+fn emoji(c: char) -> bool {
+    matches!(c, '\u{2190}'..='\u{2BFF}' | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// `text`, cut into what one Backspace deletes: a character, or an emoji with all it is made of. A thumb and its colour
+/// are two characters, and a family is seven.
+pub fn keys(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let flag = |c: char| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+        let style = |c: char| matches!(c, '\u{FE0E}' | '\u{FE0F}' | KEYCAP | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}');
+        let mut chars = rest.chars().peekable();
+        let first = chars.next()?;
+        let mut end = first.len_utf8();
+        if flag(first) {
+            end += chars.next_if(|&c| flag(c)).map_or(0, char::len_utf8);
+        } else if emoji(first) || chars.peek().is_some_and(|&c| matches!(c, '\u{FE0F}' | KEYCAP)) {
+            let mut joined = false;
+            while let Some(c) = chars.next_if(|&c| style(c) || c == '\u{200D}' || (joined && emoji(c))) {
+                joined = c == '\u{200D}';
+                end += c.len_utf8();
+            }
+        }
+        let (key, after) = rest.split_at(end);
+        rest = after;
+        Some(key)
+    })
 }
 
 /// Whether Backspace deletes exactly this. Where marks join onto letters, as in Hindi or Thai, apps
@@ -564,6 +596,17 @@ mod tests {
     }
 
     #[test]
+    fn scratched_emoji_take_nothing_else_along() {
+        let (mut typed, mut screen) = (Typed::default(), "Mine. ".to_owned());
+        apply(&mut screen, &typed.sentence("One 👨‍👩‍👧."));
+        apply(&mut screen, &typed.sentence("Love ❤️👍🏽🇫🇷."));
+        apply(&mut screen, &typed.sentence(&commands("Scratch that.")));
+        assert_eq!(screen, "Mine. One 👨‍👩‍👧.");
+        apply(&mut screen, &typed.sentence(&commands("Scratch that.")));
+        assert_eq!(screen, "Mine. ");
+    }
+
+    #[test]
     fn a_sentence_is_deleted_only_where_it_is() {
         assert_eq!(erase_to("One. Two three. ", "Two three."), Some(11));
         assert_eq!(erase_to("I said two three", "Two three."), Some(9));
@@ -571,6 +614,8 @@ mod tests {
             assert_eq!(erase_to(before, "Two three."), None, "{before}");
         }
         assert_eq!(erase_to("One.", ""), None);
+        assert_eq!(erase_to("One. Nice ❤️👍🏽. ", "Nice ❤️👍🏽."), Some(9));
+        assert_eq!(erase_to("One. Step 1️⃣ 🇫🇷", "Step 1️⃣ 🇫🇷."), Some(8));
     }
 
     #[test]
@@ -609,7 +654,7 @@ mod tests {
 
     fn apply(screen: &mut String, edit: &Edit) {
         for _ in 0..edit.erase {
-            screen.pop();
+            screen.truncate(screen.len() - keys(screen).last().map_or(0, str::len));
         }
         screen.push_str(&edit.text);
     }

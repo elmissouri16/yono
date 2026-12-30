@@ -1,6 +1,6 @@
 [package]
 name = "yono"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2024"
 description = "Local voice dictation: hold a key, speak, and the text lands at your cursor."
 
@@ -44,6 +44,9 @@ serde_json = "1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSSound", "NSWorkspace", "libc"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSValue", "NSProcessInfo"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSRange"] }
 
 # Speech runs in this crate: a debug build of it would be far too slow to dictate with.
 [profile.dev.package.tinyasr]
